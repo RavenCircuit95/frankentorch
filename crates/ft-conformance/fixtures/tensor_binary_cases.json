@@ -1,0 +1,108 @@
+{
+  "cases": [
+    {
+      "name": "tensor_add_basic",
+      "op": "add",
+      "lhs": [2.0, 4.0],
+      "rhs": [3.0, 2.0],
+      "shape": [2],
+      "expected_output": [5.0, 6.0],
+      "expected_lhs_grad": [1.0, 1.0],
+      "expected_rhs_grad": [1.0, 1.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-001", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:add_mul_scalar_core"]
+    },
+    {
+      "name": "tensor_sub_basic",
+      "op": "sub",
+      "lhs": [2.0, 4.0],
+      "rhs": [3.0, 2.0],
+      "shape": [2],
+      "expected_output": [-1.0, 2.0],
+      "expected_lhs_grad": [1.0, 1.0],
+      "expected_rhs_grad": [-1.0, -1.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-003", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:add_mul_scalar_core"]
+    },
+    {
+      "name": "tensor_mul_basic",
+      "op": "mul",
+      "lhs": [2.0, 4.0],
+      "rhs": [3.0, 2.0],
+      "shape": [2],
+      "expected_output": [6.0, 8.0],
+      "expected_lhs_grad": [3.0, 2.0],
+      "expected_rhs_grad": [2.0, 4.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-002", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:add_mul_scalar_core"]
+    },
+    {
+      "name": "tensor_div_basic",
+      "op": "div",
+      "lhs": [2.0, 4.0],
+      "rhs": [3.0, 2.0],
+      "shape": [2],
+      "expected_output": [0.6666666666666666, 2.0],
+      "expected_lhs_grad": [0.3333333333333333, 0.5],
+      "expected_rhs_grad": [-0.2222222222222222, -1.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-004", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:add_mul_scalar_core"]
+    },
+    {
+      "name": "tensor_matmul_basic",
+      "op": "matmul",
+      "lhs": [1.0, 2.0, 3.0, 4.0],
+      "rhs": [5.0, 6.0, 7.0, 8.0],
+      "shape": [2, 2],
+      "expected_output": [19.0, 22.0, 43.0, 50.0],
+      "expected_lhs_grad": [11.0, 15.0, 11.0, 15.0],
+      "expected_rhs_grad": [4.0, 4.0, 6.0, 6.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-005", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:matmul_core"]
+    },
+    {
+      "name": "tensor_dot_basic",
+      "op": "dot",
+      "lhs": [1.0, 2.0, 3.0],
+      "rhs": [4.0, 5.0, 6.0],
+      "shape": [3],
+      "expected_output": [32.0],
+      "expected_lhs_grad": [4.0, 5.0, 6.0],
+      "expected_rhs_grad": [1.0, 2.0, 3.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-006", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:dot_core"]
+    },
+    {
+      "name": "tensor_min_basic",
+      "op": "min",
+      "lhs": [3.0, 1.0, 5.0],
+      "rhs": [2.0, 4.0, 3.0],
+      "shape": [3],
+      "expected_output": [2.0, 1.0, 3.0],
+      "expected_lhs_grad": [0.0, 1.0, 0.0],
+      "expected_rhs_grad": [1.0, 0.0, 1.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-007", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:min_max_core"]
+    },
+    {
+      "name": "tensor_max_basic",
+      "op": "max",
+      "lhs": [3.0, 1.0, 5.0],
+      "rhs": [2.0, 4.0, 3.0],
+      "shape": [3],
+      "expected_output": [3.0, 4.0, 5.0],
+      "expected_lhs_grad": [1.0, 0.0, 1.0],
+      "expected_rhs_grad": [0.0, 1.0, 0.0],
+      "tolerance": 1e-12,
+      "contract_ids": ["CPU-KERNEL-008", "INV-KERNEL-MATH"],
+      "e2e_scenarios": ["cpu_kernel:min_max_core"]
+    }
+  ]
+}

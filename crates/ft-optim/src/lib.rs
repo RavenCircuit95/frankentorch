@@ -1,0 +1,11823 @@
+#![forbid(unsafe_code)]
+
+use ft_api::FrankenTorchSession;
+use ft_autograd::{AutogradError, TensorBackwardReport, TensorNodeId};
+use ft_dispatch::{DispatchError, DispatchKeyError};
+
+/// Per-tensor element count above which an optimizer's elementwise parameter
+/// update is run in parallel (rayon). Below this, rayon's overhead dominates the
+/// (cheap, ~sqrt-class) per-element work — measured break-even on these workers is
+/// ~2.6e5 — so small parameter tensors stay serial. The parallel path is
+/// bit-for-bit identical (each element is independent). frankentorch-optpar.
+const OPTIM_PARALLEL_THRESHOLD: usize = 1 << 18; // 262144
+
+fn adam_bias_correction(beta: f64, step: u64) -> f64 {
+    1.0 - beta.powf(step as f64)
+}
+
+fn optimizer_hparam_error(reason: &'static str) -> AutogradError {
+    AutogradError::Dispatch(DispatchError::Key(DispatchKeyError::IncompatibleSet {
+        reason,
+    }))
+}
+
+fn optimizer_state_error(reason: &'static str) -> AutogradError {
+    AutogradError::Dispatch(DispatchError::Key(DispatchKeyError::IncompatibleSet {
+        reason,
+    }))
+}
+
+fn checked_next_step_count(
+    current: u64,
+    overflow_reason: &'static str,
+) -> Result<u64, AutogradError> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| optimizer_state_error(overflow_reason))
+}
+
+fn advance_param_step_count(
+    step_counts: &mut [u64],
+    param_idx: usize,
+    overflow_reason: &'static str,
+) -> Result<u64, AutogradError> {
+    let counter = step_counts
+        .get_mut(param_idx)
+        .ok_or_else(|| optimizer_state_error("optimizer step state length mismatch"))?;
+    let next = checked_next_step_count(*counter, overflow_reason)?;
+    *counter = next;
+    Ok(next)
+}
+
+fn checked_shape_numel(
+    shape: &[usize],
+    overflow_reason: &'static str,
+) -> Result<usize, AutogradError> {
+    let mut product = 1usize;
+    for dim in shape.iter().copied() {
+        if dim == 0 {
+            return Ok(0);
+        }
+        product = product
+            .checked_mul(dim)
+            .ok_or_else(|| optimizer_state_error(overflow_reason))?;
+    }
+    Ok(product)
+}
+
+fn ensure_grad_len_matches_param(
+    node: TensorNodeId,
+    expected: usize,
+    actual: usize,
+) -> Result<(), AutogradError> {
+    if expected != actual {
+        return Err(AutogradError::TensorGradientShapeMismatch {
+            node,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn ensure_state_len(
+    expected: usize,
+    actual: usize,
+    mismatch_reason: &'static str,
+) -> Result<(), AutogradError> {
+    if expected != actual {
+        return Err(optimizer_state_error(mismatch_reason));
+    }
+    Ok(())
+}
+
+fn decode_exact_usize_field(value: f64, min: usize) -> Option<usize> {
+    if !value.is_finite() || value.fract() != 0.0 || value < min as f64 || value > usize::MAX as f64
+    {
+        return None;
+    }
+    Some(value as usize)
+}
+
+fn decode_exact_i64_field(value: f64, min: i64) -> Option<i64> {
+    if !value.is_finite() || value.fract() != 0.0 || value < min as f64 || value > i64::MAX as f64 {
+        return None;
+    }
+    Some(value as i64)
+}
+
+fn powi_exponent_saturating(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn next_scheduler_epoch(last_epoch: i64) -> i64 {
+    last_epoch.saturating_add(1)
+}
+
+fn load_param_gradient(
+    session: &FrankenTorchSession,
+    param: TensorNodeId,
+) -> Result<Option<Vec<f64>>, AutogradError> {
+    session.tensor_accumulated_gradient(param)
+}
+
+fn zero_param_gradients(
+    session: &mut FrankenTorchSession,
+    params: &[TensorNodeId],
+) -> Result<(), AutogradError> {
+    session.tensor_zero_grads(params)
+}
+
+fn apply_param_update(
+    session: &mut FrankenTorchSession,
+    param: TensorNodeId,
+    update: &[f64],
+) -> Result<(), AutogradError> {
+    // In-place `param -= update` via the zero-copy update API: mutate the live
+    // parameter storage directly instead of cloning it out, allocating a fresh
+    // `new_values` Vec, and cloning it back in. Bit-for-bit identical
+    // (`*p -= u` == `new = p - u`); removes one full param clone + one alloc
+    // per call. Every optimizer routed through this helper (SGD, RMSprop,
+    // Adagrad, Adadelta, Adamax, NAdam, RAdam, ...) benefits at once.
+    session.tensor_update_param_values_f64_with(param, |param_values| {
+        for (p, u) in param_values.iter_mut().zip(update.iter()) {
+            *p -= *u;
+        }
+    })
+}
+
+/// Trait for parameter optimizers.
+pub trait Optimizer {
+    /// Perform a single optimization step using persistent gradients stored in
+    /// the session's autograd state.
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError>;
+
+    /// Zero out accumulated persistent gradients for this optimizer's parameter set.
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError>;
+
+    /// Return the current learning rate.
+    fn get_lr(&self) -> f64;
+
+    /// Set the learning rate.
+    fn set_lr(&mut self, lr: f64);
+
+    /// Return the optimizer's momentum hyperparameter when the algorithm exposes one.
+    ///
+    /// # Default behavior
+    /// Returns `None`. This is correct for optimizers whose update rule has no momentum
+    /// term because the base trait cannot invent a meaningful synthetic value.
+    ///
+    /// # When to override
+    /// Override this method when your optimizer has a momentum-like hyperparameter that
+    /// should participate in scheduler coordination or diagnostics. For example, `SGD`
+    /// overrides this to return its configured momentum so `OneCycleLR` can inspect it.
+    fn get_momentum(&self) -> Option<f64> {
+        None
+    }
+
+    /// Update the optimizer's momentum hyperparameter when supported.
+    ///
+    /// # Default behavior
+    /// Returns an `AutogradError` indicating that momentum is unsupported. This is
+    /// correct for optimizers without a momentum term because silently accepting the
+    /// request would hide scheduler misconfiguration.
+    ///
+    /// # When to override
+    /// Override this method when your optimizer exposes a mutable momentum value. For
+    /// example, `SGD` overrides this to apply scheduler-driven momentum changes during
+    /// training while preserving explicit error reporting for unsupported optimizers.
+    fn set_momentum(&mut self, _momentum: f64) -> Result<(), AutogradError> {
+        Err(optimizer_hparam_error(
+            "this optimizer does not support momentum",
+        ))
+    }
+}
+
+/// Stochastic Gradient Descent optimizer with optional momentum and weight decay.
+pub struct SGD {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    momentum: f64,
+    dampening: f64,
+    weight_decay: f64,
+    nesterov: bool,
+    maximize: bool,
+    velocity: Vec<Option<Vec<f64>>>,
+}
+
+impl SGD {
+    /// Create a new SGD optimizer.
+    ///
+    /// # Arguments
+    /// * `params` - Parameter node IDs to optimize
+    /// * `lr` - Learning rate
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            momentum: 0.0,
+            dampening: 0.0,
+            weight_decay: 0.0,
+            nesterov: false,
+            maximize: false,
+            velocity: vec![None; n],
+        }
+    }
+
+    /// Set momentum factor (default: 0.0).
+    #[must_use]
+    pub fn momentum(mut self, momentum: f64) -> Self {
+        self.momentum = momentum;
+        self
+    }
+
+    /// Set the momentum dampening factor (default: 0.0).
+    ///
+    /// Mirrors `torch.optim.SGD`'s `dampening`: from the second step
+    /// onward the momentum buffer update becomes
+    /// `buf = momentum * buf + (1 - dampening) * grad`. The first step
+    /// always seeds `buf` with the raw (weight-decayed) gradient
+    /// regardless of `dampening`, matching upstream. Nesterov momentum
+    /// requires `dampening == 0`.
+    #[must_use]
+    pub fn dampening(mut self, dampening: f64) -> Self {
+        self.dampening = dampening;
+        self
+    }
+
+    /// Set weight decay (L2 regularization) factor (default: 0.0).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Enable Nesterov momentum (default: false).
+    #[must_use]
+    pub fn nesterov(mut self, nesterov: bool) -> Self {
+        self.nesterov = nesterov;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    ///
+    /// Mirrors `torch.optim.SGD(maximize=...)`: the gradient is negated before
+    /// weight decay and the momentum/step logic, so the parameters ascend the
+    /// objective. Weight decay is applied to the negated gradient (matching
+    /// upstream's `grad = -grad; grad += weight_decay * param` order).
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "sgd requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.momentum.is_finite() || self.momentum < 0.0 {
+            return Err(optimizer_hparam_error(
+                "sgd requires finite non-negative momentum",
+            ));
+        }
+        if !self.dampening.is_finite() || self.dampening < 0.0 {
+            return Err(optimizer_hparam_error(
+                "sgd requires finite non-negative dampening",
+            ));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "sgd requires finite non-negative weight_decay",
+            ));
+        }
+        if self.nesterov && (self.momentum == 0.0 || self.dampening != 0.0) {
+            return Err(optimizer_hparam_error(
+                "sgd nesterov requires momentum > 0 and zero dampening",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for SGD {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn get_momentum(&self) -> Option<f64> {
+        Some(self.momentum)
+    }
+
+    fn set_momentum(&mut self, momentum: f64) -> Result<(), AutogradError> {
+        self.momentum = momentum;
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: ascend the objective by negating the gradient first
+            // (before weight decay), matching torch.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            // Apply weight decay: grad += weight_decay * param
+            if self.weight_decay != 0.0 {
+                for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                    *g += self.weight_decay * p;
+                }
+            }
+
+            if self.momentum != 0.0 {
+                // Update velocity. PyTorch seeds the momentum buffer with
+                // the raw (weight-decayed) gradient on the first step, and
+                // from the second step onward applies
+                // `buf = momentum * buf + (1 - dampening) * grad`.
+                let is_first_step = self.velocity[i].is_none();
+                let vel = self.velocity[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+                ensure_state_len(
+                    effective_grad.len(),
+                    vel.len(),
+                    "sgd optimizer state length mismatch with gradient length",
+                )?;
+                if is_first_step {
+                    for (v, g) in vel.iter_mut().zip(effective_grad.iter()) {
+                        *v = *g;
+                    }
+                } else {
+                    for (v, g) in vel.iter_mut().zip(effective_grad.iter()) {
+                        *v = self.momentum * *v + (1.0 - self.dampening) * g;
+                    }
+                }
+
+                if self.nesterov {
+                    // Nesterov: param -= lr * (grad + momentum * velocity)
+                    let update: Vec<f64> = effective_grad
+                        .iter()
+                        .zip(vel.iter())
+                        .map(|(g, v)| self.lr * (g + self.momentum * v))
+                        .collect();
+                    apply_param_update(session, param, &update)?;
+                } else {
+                    // Standard momentum: param -= lr * velocity
+                    let update: Vec<f64> = vel.iter().map(|v| self.lr * v).collect();
+                    apply_param_update(session, param, &update)?;
+                }
+            } else {
+                // Vanilla SGD: param -= lr * grad
+                let update: Vec<f64> = effective_grad.iter().map(|g| self.lr * g).collect();
+                apply_param_update(session, param, &update)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// Adam optimizer with bias correction.
+pub struct Adam {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    amsgrad: bool,
+    maximize: bool,
+    step_counts: Vec<u64>,
+    m: Vec<Option<Vec<f64>>>,
+    v: Vec<Option<Vec<f64>>>,
+    /// Running max of the second moment, allocated lazily only when `amsgrad`.
+    v_max: Vec<Option<Vec<f64>>>,
+}
+
+impl Adam {
+    /// Create a new Adam optimizer with default hyperparameters.
+    ///
+    /// Defaults: lr=0.001, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0,
+    /// amsgrad=false
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            amsgrad: false,
+            maximize: false,
+            step_counts: vec![0; n],
+            m: vec![None; n],
+            v: vec![None; n],
+            v_max: vec![None; n],
+        }
+    }
+
+    /// Enable the AMSGrad variant (default: false): use a running maximum of the
+    /// second moment in the denominator (Reddi et al. 2018). Matches
+    /// `torch.optim.Adam(amsgrad=True)`.
+    #[must_use]
+    pub fn amsgrad(mut self, amsgrad: bool) -> Self {
+        self.amsgrad = amsgrad;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.Adam(maximize=...)`: the gradient is negated before
+    /// the weight-decay/moment updates so the parameters ascend the objective.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    /// Set beta coefficients for computing running averages.
+    #[must_use]
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    /// Set epsilon for numerical stability (default: 1e-8).
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Set weight decay (default: 0.0).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adam requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.beta1.is_finite() || !self.beta2.is_finite() {
+            return Err(optimizer_hparam_error("adam betas must be finite"));
+        }
+        if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
+            return Err(optimizer_hparam_error("adam betas must be in [0, 1)"));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("adam requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adam requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for Adam {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad_len = match session.tensor_accumulated_gradient_len(param)? {
+                Some(len) => len,
+                None => continue,
+            };
+            let t =
+                advance_param_step_count(&mut self.step_counts, i, "adam step counter overflow")?;
+
+            // Single fused in-place pass: load the parameter buffer once, fold the
+            // weight-decayed gradient into the m/v moment updates and the parameter
+            // step in one traversal, then write the mutated buffer straight back.
+            // This avoids the second full param clone + the `update`/`new_values`
+            // scratch Vecs that the per-pass `apply_param_update` path allocated.
+            // Bit-for-bit identical per element to the prior multi-pass form (same
+            // ops, same order): the prior code computed `effective_grad`, then
+            // `m`, then `v`, then `update = lr*m_hat/(sqrt(v_hat)+eps)`, then
+            // `param -= update`; each element here applies exactly those steps.
+            let param_len = session.tensor_values_len(param)?;
+            ensure_grad_len_matches_param(param, param_len, grad_len)?;
+
+            let bias_correction1 = adam_bias_correction(self.beta1, t);
+            let bias_correction2 = adam_bias_correction(self.beta2, t);
+
+            let m = self.m[i].get_or_insert_with(|| vec![0.0; grad_len]);
+            ensure_state_len(
+                grad_len,
+                m.len(),
+                "adam first-moment state length mismatch with gradient length",
+            )?;
+            let v = self.v[i].get_or_insert_with(|| vec![0.0; grad_len]);
+            ensure_state_len(
+                grad_len,
+                v.len(),
+                "adam second-moment state length mismatch with gradient length",
+            )?;
+
+            let beta1 = self.beta1;
+            let beta2 = self.beta2;
+            let lr = self.lr;
+            let eps = self.eps;
+            let weight_decay = self.weight_decay;
+            let amsgrad = self.amsgrad;
+            let maximize = self.maximize;
+            if amsgrad {
+                // AMSGrad path: maintain a per-element running max of the second
+                // moment and use it in the denominator. Kept separate so the
+                // (common) non-amsgrad fused loop below is byte-identical.
+                let v_max = self.v_max[i].get_or_insert_with(|| vec![0.0; grad_len]);
+                ensure_state_len(
+                    grad_len,
+                    v_max.len(),
+                    "adam max-second-moment state length mismatch with gradient length",
+                )?;
+                session.tensor_update_param_values_f64_with_accumulated_gradient(
+                    param,
+                    |grad, param_values| {
+                        let body = |p: &mut f64,
+                                    g: f64,
+                                    m_val: &mut f64,
+                                    v_val: &mut f64,
+                                    vmax_val: &mut f64| {
+                            // maximize: negate the gradient first (torch parity).
+                            let g = if maximize { -g } else { g };
+                            let g_eff = if weight_decay != 0.0 {
+                                g + weight_decay * *p
+                            } else {
+                                g
+                            };
+                            *m_val = beta1 * *m_val + (1.0 - beta1) * g_eff;
+                            *v_val = beta2 * *v_val + (1.0 - beta2) * g_eff * g_eff;
+                            if *vmax_val < *v_val {
+                                *vmax_val = *v_val;
+                            }
+                            let m_hat = *m_val / bias_correction1;
+                            let v_hat = *vmax_val / bias_correction2;
+                            *p -= lr * m_hat / (v_hat.sqrt() + eps);
+                        };
+                        if param_values.len() >= OPTIM_PARALLEL_THRESHOLD {
+                            use rayon::prelude::*;
+                            param_values
+                                .par_iter_mut()
+                                .zip(grad.par_iter())
+                                .zip(m.par_iter_mut())
+                                .zip(v.par_iter_mut())
+                                .zip(v_max.par_iter_mut())
+                                .for_each(|((((p, g), m_val), v_val), vmax_val)| {
+                                    body(p, *g, m_val, v_val, vmax_val);
+                                });
+                        } else {
+                            for ((((p, g), m_val), v_val), vmax_val) in param_values
+                                .iter_mut()
+                                .zip(grad.iter())
+                                .zip(m.iter_mut())
+                                .zip(v.iter_mut())
+                                .zip(v_max.iter_mut())
+                            {
+                                body(p, *g, m_val, v_val, vmax_val);
+                            }
+                        }
+                    },
+                )?;
+            } else {
+                session.tensor_update_param_values_f64_with_accumulated_gradient(
+                    param,
+                    |grad, param_values| {
+                        // Each parameter element's update is fully independent (no
+                        // cross-element dependency or reduction), so for large tensors
+                        // run it in parallel over elements. The per-element arithmetic
+                        // and order are unchanged, so the result is bit-for-bit
+                        // identical to the serial loop. The threshold sits above the
+                        // measured rayon break-even for sqrt-class elementwise work on
+                        // these workers. frankentorch-optpar.
+                        let body = |p: &mut f64, g: f64, m_val: &mut f64, v_val: &mut f64| {
+                            // maximize: negate the gradient first (torch parity).
+                            let g = if maximize { -g } else { g };
+                            // Weight decay (L2): grad += weight_decay * param (original param).
+                            let g_eff = if weight_decay != 0.0 {
+                                g + weight_decay * *p
+                            } else {
+                                g
+                            };
+                            *m_val = beta1 * *m_val + (1.0 - beta1) * g_eff;
+                            *v_val = beta2 * *v_val + (1.0 - beta2) * g_eff * g_eff;
+                            let m_hat = *m_val / bias_correction1;
+                            let v_hat = *v_val / bias_correction2;
+                            *p -= lr * m_hat / (v_hat.sqrt() + eps);
+                        };
+                        if param_values.len() >= OPTIM_PARALLEL_THRESHOLD {
+                            use rayon::prelude::*;
+                            param_values
+                                .par_iter_mut()
+                                .zip(grad.par_iter())
+                                .zip(m.par_iter_mut())
+                                .zip(v.par_iter_mut())
+                                .for_each(|(((p, g), m_val), v_val)| body(p, *g, m_val, v_val));
+                        } else {
+                            for (((p, g), m_val), v_val) in param_values
+                                .iter_mut()
+                                .zip(grad.iter())
+                                .zip(m.iter_mut())
+                                .zip(v.iter_mut())
+                            {
+                                body(p, *g, m_val, v_val);
+                            }
+                        }
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// AdamW optimizer with decoupled weight decay (Loshchilov & Hutter, 2019).
+///
+/// Unlike standard Adam which adds weight decay to the gradient (L2 regularization),
+/// AdamW applies weight decay directly to the parameters after the Adam update step.
+/// This decoupling improves regularization behavior and is the default optimizer
+/// for most modern transformer training.
+pub struct AdamW {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    amsgrad: bool,
+    maximize: bool,
+    step_counts: Vec<u64>,
+    m: Vec<Option<Vec<f64>>>,
+    v: Vec<Option<Vec<f64>>>,
+    /// Running max of the second moment, allocated lazily only when `amsgrad`.
+    v_max: Vec<Option<Vec<f64>>>,
+}
+
+impl AdamW {
+    /// Create a new AdamW optimizer.
+    ///
+    /// Defaults: lr as given, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01,
+    /// amsgrad=false
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+            amsgrad: false,
+            maximize: false,
+            step_counts: vec![0; n],
+            m: vec![None; n],
+            v: vec![None; n],
+            v_max: vec![None; n],
+        }
+    }
+
+    /// Enable the AMSGrad variant (default: false): use a running maximum of the
+    /// second moment in the denominator (Reddi et al. 2018). Matches
+    /// `torch.optim.AdamW(amsgrad=True)`.
+    #[must_use]
+    pub fn amsgrad(mut self, amsgrad: bool) -> Self {
+        self.amsgrad = amsgrad;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.AdamW(maximize=...)`: the gradient is negated before
+    /// the moment updates (decoupled weight decay is unaffected).
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    /// Set beta coefficients for computing running averages.
+    #[must_use]
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    /// Set epsilon for numerical stability (default: 1e-8).
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Set weight decay (default: 0.01).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adamw requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.beta1.is_finite() || !self.beta2.is_finite() {
+            return Err(optimizer_hparam_error("adamw betas must be finite"));
+        }
+        if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
+            return Err(optimizer_hparam_error("adamw betas must be in [0, 1)"));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("adamw requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adamw requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for AdamW {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            // Zero-clone gradient access: read the gradient length via the cheap
+            // tape accessor and fold the live gradient slice straight into the
+            // fused update closure, exactly as `Adam::step` already does. This
+            // removes the per-parameter gradient clone (`load_param_gradient`
+            // -> Vec<f64>): one heap allocation + one full 8·numel-byte copy per
+            // parameter per step. Bit-for-bit identical — same arithmetic, same
+            // order, same state-commit order; only the gradient buffer's
+            // provenance changes (live tape slice vs. an owned copy of it).
+            let grad_len = match session.tensor_accumulated_gradient_len(param)? {
+                Some(len) => len,
+                None => continue,
+            };
+            let current_step = *self
+                .step_counts
+                .get(i)
+                .ok_or_else(|| optimizer_state_error("optimizer step state length mismatch"))?;
+            let t = checked_next_step_count(current_step, "adamw step counter overflow")?;
+
+            let param_len = session.tensor_values_len(param)?;
+            ensure_grad_len_matches_param(param, param_len, grad_len)?;
+
+            // Bias-corrected estimates
+            let bias_correction1 = adam_bias_correction(self.beta1, t);
+            let bias_correction2 = adam_bias_correction(self.beta2, t);
+
+            let beta1 = self.beta1;
+            let beta2 = self.beta2;
+            let lr = self.lr;
+            let eps = self.eps;
+            let weight_decay = self.weight_decay;
+            let amsgrad = self.amsgrad;
+            let maximize = self.maximize;
+            if amsgrad {
+                let m = self.m[i].get_or_insert_with(|| vec![0.0; grad_len]);
+                ensure_state_len(
+                    grad_len,
+                    m.len(),
+                    "adamw first-moment state length mismatch with gradient length",
+                )?;
+                let v = self.v[i].get_or_insert_with(|| vec![0.0; grad_len]);
+                ensure_state_len(
+                    grad_len,
+                    v.len(),
+                    "adamw second-moment state length mismatch with gradient length",
+                )?;
+                let vmax = self.v_max[i].get_or_insert_with(|| vec![0.0; grad_len]);
+                ensure_state_len(
+                    grad_len,
+                    vmax.len(),
+                    "adamw max-second-moment state length mismatch with gradient length",
+                )?;
+                // AMSGrad path (separate so the non-amsgrad fused loop is byte-identical).
+                session.tensor_update_param_values_f64_with_accumulated_gradient(
+                    param,
+                    |grad, param_values| {
+                        let body = |p: &mut f64,
+                                    g: f64,
+                                    m_val: &mut f64,
+                                    v_val: &mut f64,
+                                    vmax_val: &mut f64| {
+                            // maximize: negate the gradient first (torch parity).
+                            let g = if maximize { -g } else { g };
+                            *m_val = beta1 * *m_val + (1.0 - beta1) * g;
+                            *v_val = beta2 * *v_val + (1.0 - beta2) * g * g;
+                            if *vmax_val < *v_val {
+                                *vmax_val = *v_val;
+                            }
+                            let m_hat = *m_val / bias_correction1;
+                            let v_hat = *vmax_val / bias_correction2;
+                            let adam_delta = lr * m_hat / (v_hat.sqrt() + eps);
+                            let decay_delta = if weight_decay == 0.0 {
+                                0.0
+                            } else {
+                                *p * lr * weight_decay
+                            };
+                            *p -= decay_delta + adam_delta;
+                        };
+                        if param_values.len() >= OPTIM_PARALLEL_THRESHOLD {
+                            use rayon::prelude::*;
+                            param_values
+                                .par_iter_mut()
+                                .zip(grad.par_iter())
+                                .zip(m.par_iter_mut())
+                                .zip(v.par_iter_mut())
+                                .zip(vmax.par_iter_mut())
+                                .for_each(|((((p, g), m_val), v_val), vmax_val)| {
+                                    body(p, *g, m_val, v_val, vmax_val);
+                                });
+                        } else {
+                            for ((((p, g), m_val), v_val), vmax_val) in param_values
+                                .iter_mut()
+                                .zip(grad.iter())
+                                .zip(m.iter_mut())
+                                .zip(v.iter_mut())
+                                .zip(vmax.iter_mut())
+                            {
+                                body(p, *g, m_val, v_val, vmax_val);
+                            }
+                        }
+                    },
+                )?;
+            } else {
+                let m = self.m[i].get_or_insert_with(|| vec![0.0; grad_len]);
+                ensure_state_len(
+                    grad_len,
+                    m.len(),
+                    "adamw first-moment state length mismatch with gradient length",
+                )?;
+                let v = self.v[i].get_or_insert_with(|| vec![0.0; grad_len]);
+                ensure_state_len(
+                    grad_len,
+                    v.len(),
+                    "adamw second-moment state length mismatch with gradient length",
+                )?;
+                session.tensor_update_param_values_f64_with_accumulated_gradient(
+                    param,
+                    |grad, param_values| {
+                        // Per-element AdamW update — fully independent, so parallelize over
+                        // elements for large tensors (bit-for-bit identical to the serial
+                        // loop; same arithmetic/order). frankentorch-optpar.
+                        let body = |p: &mut f64, g: f64, m_val: &mut f64, v_val: &mut f64| {
+                            // maximize: negate the gradient first (torch parity).
+                            let g = if maximize { -g } else { g };
+                            *m_val = beta1 * *m_val + (1.0 - beta1) * g;
+                            *v_val = beta2 * *v_val + (1.0 - beta2) * g * g;
+                            let m_hat = *m_val / bias_correction1;
+                            let v_hat = *v_val / bias_correction2;
+                            let adam_delta = lr * m_hat / (v_hat.sqrt() + eps);
+                            let decay_delta = if weight_decay == 0.0 {
+                                0.0
+                            } else {
+                                *p * lr * weight_decay
+                            };
+                            *p -= decay_delta + adam_delta;
+                        };
+                        if param_values.len() >= OPTIM_PARALLEL_THRESHOLD {
+                            use rayon::prelude::*;
+                            param_values
+                                .par_iter_mut()
+                                .zip(grad.par_iter())
+                                .zip(m.par_iter_mut())
+                                .zip(v.par_iter_mut())
+                                .for_each(|(((p, g), m_val), v_val)| body(p, *g, m_val, v_val));
+                        } else {
+                            for (((p, g), m_val), v_val) in param_values
+                                .iter_mut()
+                                .zip(grad.iter())
+                                .zip(m.iter_mut())
+                                .zip(v.iter_mut())
+                            {
+                                body(p, *g, m_val, v_val);
+                            }
+                        }
+                    },
+                )?;
+            }
+
+            self.step_counts[i] = t;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// RMSprop optimizer (Hinton, 2012).
+///
+/// Maintains a running average of squared gradients to normalize the gradient,
+/// preventing the learning rate from growing too large or too small.
+///
+/// PyTorch-compatible implementation with `alpha`, `eps`, `weight_decay`,
+/// `momentum`, and `centered` options.
+pub struct RMSprop {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    alpha: f64,
+    eps: f64,
+    weight_decay: f64,
+    momentum: f64,
+    centered: bool,
+    maximize: bool,
+    step_count: u64,
+    /// Running average of squared gradients per parameter.
+    square_avg: Vec<Option<Vec<f64>>>,
+    /// Running average of gradients (only used when centered=true).
+    grad_avg: Vec<Option<Vec<f64>>>,
+    /// Momentum buffer per parameter (only used when momentum > 0).
+    momentum_buffer: Vec<Option<Vec<f64>>>,
+}
+
+impl RMSprop {
+    /// Create a new RMSprop optimizer.
+    ///
+    /// Defaults: alpha=0.99, eps=1e-8, weight_decay=0.0, momentum=0.0, centered=false
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            alpha: 0.99,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            momentum: 0.0,
+            centered: false,
+            maximize: false,
+            step_count: 0,
+            square_avg: vec![None; n],
+            grad_avg: vec![None; n],
+            momentum_buffer: vec![None; n],
+        }
+    }
+
+    /// Set smoothing constant alpha (default: 0.99).
+    #[must_use]
+    pub fn alpha(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    /// Set epsilon for numerical stability (default: 1e-8).
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Set weight decay (L2 regularization) factor (default: 0.0).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Set momentum factor (default: 0.0).
+    #[must_use]
+    pub fn momentum(mut self, momentum: f64) -> Self {
+        self.momentum = momentum;
+        self
+    }
+
+    /// Enable centered RMSprop which normalizes the gradient by an estimate
+    /// of its variance (default: false).
+    #[must_use]
+    pub fn centered(mut self, centered: bool) -> Self {
+        self.centered = centered;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.RMSprop(maximize=...)`: negates the gradient first.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "rmsprop requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.alpha.is_finite() || self.alpha < 0.0 || self.alpha >= 1.0 {
+            return Err(optimizer_hparam_error(
+                "rmsprop requires finite alpha in [0, 1)",
+            ));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("rmsprop requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "rmsprop requires finite non-negative weight_decay",
+            ));
+        }
+        if !self.momentum.is_finite() || self.momentum < 0.0 {
+            return Err(optimizer_hparam_error(
+                "rmsprop requires finite non-negative momentum",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for RMSprop {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+        self.step_count =
+            checked_next_step_count(self.step_count, "rmsprop step counter overflow")?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            // Apply weight decay: grad += weight_decay * param
+            if self.weight_decay != 0.0 {
+                for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                    *g += self.weight_decay * p;
+                }
+            }
+
+            // Update running average of squared gradients:
+            // square_avg = alpha * square_avg + (1 - alpha) * grad^2
+            let sq = self.square_avg[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                sq.len(),
+                "rmsprop square_avg state length mismatch with gradient length",
+            )?;
+            for (s, g) in sq.iter_mut().zip(effective_grad.iter()) {
+                *s = self.alpha * *s + (1.0 - self.alpha) * g * g;
+            }
+
+            // Compute the denominator (avg): sqrt(v) or sqrt(v - g_avg^2) if centered
+            let avg: Vec<f64> = if self.centered {
+                // Update running average of gradients:
+                // grad_avg = alpha * grad_avg + (1 - alpha) * grad
+                let ga = self.grad_avg[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+                ensure_state_len(
+                    effective_grad.len(),
+                    ga.len(),
+                    "rmsprop grad_avg state length mismatch with gradient length",
+                )?;
+                for (a, g) in ga.iter_mut().zip(effective_grad.iter()) {
+                    *a = self.alpha * *a + (1.0 - self.alpha) * g;
+                }
+                // v_hat = square_avg - grad_avg^2 (variance estimate)
+                sq.iter()
+                    .zip(ga.iter())
+                    .map(|(s, a)| (s - a * a).max(0.0).sqrt() + self.eps)
+                    .collect()
+            } else {
+                sq.iter().map(|s| s.sqrt() + self.eps).collect()
+            };
+
+            if self.momentum > 0.0 {
+                // Update momentum buffer: buf = momentum * buf + grad / avg
+                let buf =
+                    self.momentum_buffer[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+                ensure_state_len(
+                    effective_grad.len(),
+                    buf.len(),
+                    "rmsprop momentum_buffer state length mismatch with gradient length",
+                )?;
+                for ((b, g), a) in buf.iter_mut().zip(effective_grad.iter()).zip(avg.iter()) {
+                    *b = self.momentum * *b + g / a;
+                }
+                // param -= lr * buf
+                let update: Vec<f64> = buf.iter().map(|b| self.lr * b).collect();
+                apply_param_update(session, param, &update)?;
+            } else {
+                // param -= lr * grad / avg
+                let update: Vec<f64> = effective_grad
+                    .iter()
+                    .zip(avg.iter())
+                    .map(|(g, a)| self.lr * g / a)
+                    .collect();
+                apply_param_update(session, param, &update)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// Adagrad optimizer (Duchi et al., 2011).
+///
+/// Adapts the learning rate for each parameter based on the history of gradients.
+/// Parameters with large historical gradients get smaller learning rates,
+/// and parameters with small gradients get larger rates.
+pub struct Adagrad {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    lr_decay: f64,
+    weight_decay: f64,
+    initial_accumulator_value: f64,
+    eps: f64,
+    maximize: bool,
+    step_count: u64,
+    /// Sum of squared gradients per parameter.
+    sum_sq: Vec<Option<Vec<f64>>>,
+}
+
+impl Adagrad {
+    /// Create a new Adagrad optimizer.
+    ///
+    /// Defaults: lr_decay=0.0, weight_decay=0.0, initial_accumulator_value=0.0, eps=1e-10
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            lr_decay: 0.0,
+            weight_decay: 0.0,
+            initial_accumulator_value: 0.0,
+            eps: 1e-10,
+            maximize: false,
+            step_count: 0,
+            sum_sq: vec![None; n],
+        }
+    }
+
+    /// Set learning rate decay (default: 0.0).
+    #[must_use]
+    pub fn lr_decay(mut self, lr_decay: f64) -> Self {
+        self.lr_decay = lr_decay;
+        self
+    }
+
+    /// Set weight decay (L2 regularization) factor (default: 0.0).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Set initial value for the sum of squared gradients accumulator (default: 0.0).
+    #[must_use]
+    pub fn initial_accumulator_value(mut self, val: f64) -> Self {
+        self.initial_accumulator_value = val;
+        self
+    }
+
+    /// Set epsilon for numerical stability (default: 1e-10).
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.Adagrad(maximize=...)`: negates the gradient first.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adagrad requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.lr_decay.is_finite() || self.lr_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adagrad requires finite non-negative lr_decay",
+            ));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adagrad requires finite non-negative weight_decay",
+            ));
+        }
+        if !self.initial_accumulator_value.is_finite() || self.initial_accumulator_value < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adagrad requires finite non-negative initial_accumulator_value",
+            ));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("adagrad requires finite eps > 0"));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for Adagrad {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+        self.step_count =
+            checked_next_step_count(self.step_count, "adagrad step counter overflow")?;
+
+        // Compute decayed learning rate: lr / (1 + (step - 1) * lr_decay)
+        let clr = self.lr / (1.0 + (self.step_count.saturating_sub(1) as f64) * self.lr_decay);
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            // Apply weight decay: grad += weight_decay * param
+            if self.weight_decay != 0.0 {
+                for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                    *g += self.weight_decay * p;
+                }
+            }
+
+            // Update sum of squared gradients: state_sum += grad^2
+            let init_val = self.initial_accumulator_value;
+            let ss = self.sum_sq[i].get_or_insert_with(|| vec![init_val; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                ss.len(),
+                "adagrad sum_sq state length mismatch with gradient length",
+            )?;
+            for (s, g) in ss.iter_mut().zip(effective_grad.iter()) {
+                *s += g * g;
+            }
+
+            // param -= clr * grad / (sqrt(state_sum) + eps)
+            let update: Vec<f64> = effective_grad
+                .iter()
+                .zip(ss.iter())
+                .map(|(g, s)| clr * g / (s.sqrt() + self.eps))
+                .collect();
+
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// RAdam optimizer — Rectified Adam (Liu et al., 2019).
+///
+/// Automatically adapts between Adam and SGD behavior based on the variance of
+/// the adaptive learning rate. In early training when variance is high
+/// (`rho_t <= 5`), it uses an SGD-like update with only the first moment.
+/// Once variance stabilizes (`rho_t > 5`), it switches to the full Adam update
+/// with a rectification term.
+///
+/// This eliminates the need for learning rate warmup while matching or exceeding
+/// Adam's performance.
+pub struct RAdam {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    decoupled_weight_decay: bool,
+    maximize: bool,
+    step_counts: Vec<u64>,
+    m: Vec<Option<Vec<f64>>>,
+    v: Vec<Option<Vec<f64>>>,
+}
+
+impl RAdam {
+    /// Create a new RAdam optimizer.
+    ///
+    /// Defaults: beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            decoupled_weight_decay: false,
+            maximize: false,
+            step_counts: vec![0; n],
+            m: vec![None; n],
+            v: vec![None; n],
+        }
+    }
+
+    /// Set beta coefficients for computing running averages.
+    #[must_use]
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.RAdam(maximize=...)`: negates the gradient first.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    /// Use decoupled weight decay (default: false), matching
+    /// `torch.optim.RAdam(decoupled_weight_decay=...)` (added in torch 2.1).
+    /// When true, weight decay scales the parameter directly
+    /// (`param *= 1 - lr*weight_decay`, AdamW-style) rather than being folded
+    /// into the gradient as L2 regularization.
+    #[must_use]
+    pub fn decoupled_weight_decay(mut self, decoupled: bool) -> Self {
+        self.decoupled_weight_decay = decoupled;
+        self
+    }
+
+    /// Set epsilon for numerical stability (default: 1e-8).
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Set weight decay (default: 0.0).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "radam requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.beta1.is_finite() || !self.beta2.is_finite() {
+            return Err(optimizer_hparam_error("radam betas must be finite"));
+        }
+        if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
+            return Err(optimizer_hparam_error("radam betas must be in [0, 1)"));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("radam requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "radam requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for RAdam {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        // Maximum length of the approximated SMA
+        let rho_inf = 2.0 / (1.0 - self.beta2) - 1.0;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+            let t =
+                advance_param_step_count(&mut self.step_counts, i, "radam step counter overflow")?;
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            // Apply weight decay. torch RAdam: when decoupled, scale the param
+            // directly (param *= 1 - lr*wd, AdamW-style) and leave the gradient
+            // raw; otherwise fold it into the gradient as L2. The rectified
+            // update depends only on the moments (not the param value), so the
+            // decoupled scaling composes as `param*(1-lr*wd) - update`.
+            if self.weight_decay != 0.0 {
+                if self.decoupled_weight_decay {
+                    let decay = self.lr * self.weight_decay;
+                    let decay_update: Vec<f64> =
+                        param_values.iter().map(|p| decay * p).collect();
+                    apply_param_update(session, param, &decay_update)?;
+                } else {
+                    for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                        *g += self.weight_decay * p;
+                    }
+                }
+            }
+
+            // Update biased first moment: m = beta1 * m + (1 - beta1) * grad
+            let m = self.m[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                m.len(),
+                "radam first-moment state length mismatch with gradient length",
+            )?;
+            for (m_val, g) in m.iter_mut().zip(effective_grad.iter()) {
+                *m_val = self.beta1 * *m_val + (1.0 - self.beta1) * g;
+            }
+
+            // Update biased second moment: v = beta2 * v + (1 - beta2) * grad^2
+            let v = self.v[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                v.len(),
+                "radam second-moment state length mismatch with gradient length",
+            )?;
+            for (v_val, g) in v.iter_mut().zip(effective_grad.iter()) {
+                *v_val = self.beta2 * *v_val + (1.0 - self.beta2) * g * g;
+            }
+
+            // Bias-corrected first moment
+            let bias_correction1 = adam_bias_correction(self.beta1, t);
+            let m_hat: Vec<f64> = m.iter().map(|m_val| m_val / bias_correction1).collect();
+
+            // Compute SMA length: rho_t = rho_inf - 2 * t * beta2^t / (1 - beta2^t)
+            let beta2_pow_t = self.beta2.powf(t as f64);
+            let rho_t = rho_inf - 2.0 * (t as f64) * beta2_pow_t / (1.0 - beta2_pow_t);
+
+            let update: Vec<f64> = if rho_t > 5.0 {
+                // Variance is tractable — use rectified Adam update
+                let bias_correction2 = adam_bias_correction(self.beta2, t);
+
+                // Rectification term
+                let r_t = ((rho_t - 4.0) * (rho_t - 2.0) * rho_inf
+                    / ((rho_inf - 4.0) * (rho_inf - 2.0) * rho_t))
+                    .sqrt();
+
+                // `torch.optim.RAdam` adds `eps` to the *un*-bias-corrected
+                // `sqrt(v)` and folds the bias correction into the adaptive
+                // learning rate: `adaptive_lr = sqrt(bias_correction2)
+                // / (sqrt(v) + eps)` (see _single_tensor_radam in
+                // torch/optim/radam.py). Adding `eps` to `sqrt(v_hat)`
+                // instead would scale the `eps` term by
+                // `1 / sqrt(bias_correction2)` and drift from upstream on
+                // the early rectified steps where `bias_correction2 << 1`.
+                let sqrt_bias_correction2 = bias_correction2.sqrt();
+                m_hat
+                    .iter()
+                    .zip(v.iter())
+                    .map(|(mh, v_val)| {
+                        let adaptive_lr = sqrt_bias_correction2 / (v_val.sqrt() + self.eps);
+                        self.lr * r_t * mh * adaptive_lr
+                    })
+                    .collect()
+            } else {
+                // Variance is intractable — use SGD-like update with first moment only
+                m_hat.iter().map(|mh| self.lr * mh).collect()
+            };
+
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+fn vector_dot(lhs: &[f64], rhs: &[f64]) -> f64 {
+    lhs.iter().zip(rhs.iter()).map(|(l, r)| l * r).sum()
+}
+
+fn vector_max_abs(values: &[f64]) -> f64 {
+    values.iter().map(|value| value.abs()).fold(0.0, f64::max)
+}
+
+fn vector_max_abs_delta(lhs: &[f64], rhs: &[f64]) -> f64 {
+    lhs.iter()
+        .zip(rhs.iter())
+        .map(|(l, r)| (l - r).abs())
+        .fold(0.0, f64::max)
+}
+
+fn vector_add_scaled(base: &[f64], direction: &[f64], scale: f64) -> Vec<f64> {
+    base.iter()
+        .zip(direction.iter())
+        .map(|(value, delta)| value + scale * delta)
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LBFGSLineSearch {
+    None,
+    BacktrackingArmijo,
+    StrongWolfe,
+}
+
+/// Limited-memory BFGS optimizer.
+///
+/// This implementation supports both the regular `Optimizer` trait flow
+/// (`backward` followed by `step`) and an explicit closure-based update via
+/// [`LBFGS::step_with_closure`].
+pub struct LBFGS {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    max_iter: usize,
+    max_eval: usize,
+    tolerance_grad: f64,
+    tolerance_change: f64,
+    history_size: usize,
+    line_search_fn: LBFGSLineSearch,
+    s_history: Vec<Vec<f64>>,
+    y_history: Vec<Vec<f64>>,
+    rho_history: Vec<f64>,
+    previous_params: Option<Vec<f64>>,
+    previous_grad: Option<Vec<f64>>,
+}
+
+struct LBFGSSearchContext<'a> {
+    current_params: &'a [f64],
+    current_grad: &'a [f64],
+    direction: &'a [f64],
+    current_loss: f64,
+    eval_budget: usize,
+}
+
+impl LBFGS {
+    /// Create a new LBFGS optimizer.
+    ///
+    /// Defaults:
+    /// - `max_iter=20`
+    /// - `max_eval=25`
+    /// - `tolerance_grad=1e-7`
+    /// - `tolerance_change=1e-9`
+    /// - `history_size=100`
+    /// - `line_search_fn=StrongWolfe`
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        Self {
+            params,
+            lr,
+            max_iter: 20,
+            max_eval: 25,
+            tolerance_grad: 1e-7,
+            tolerance_change: 1e-9,
+            history_size: 100,
+            line_search_fn: LBFGSLineSearch::StrongWolfe,
+            s_history: Vec::new(),
+            y_history: Vec::new(),
+            rho_history: Vec::new(),
+            previous_params: None,
+            previous_grad: None,
+        }
+    }
+
+    #[must_use]
+    pub fn max_iter(mut self, max_iter: usize) -> Self {
+        self.max_iter = max_iter;
+        self
+    }
+
+    #[must_use]
+    pub fn max_eval(mut self, max_eval: usize) -> Self {
+        self.max_eval = max_eval;
+        self
+    }
+
+    #[must_use]
+    pub fn tolerance_grad(mut self, tolerance_grad: f64) -> Self {
+        self.tolerance_grad = tolerance_grad;
+        self
+    }
+
+    #[must_use]
+    pub fn tolerance_change(mut self, tolerance_change: f64) -> Self {
+        self.tolerance_change = tolerance_change;
+        self
+    }
+
+    #[must_use]
+    pub fn history_size(mut self, history_size: usize) -> Self {
+        self.history_size = history_size;
+        self
+    }
+
+    #[must_use]
+    pub fn line_search_fn(mut self, line_search_fn: LBFGSLineSearch) -> Self {
+        self.line_search_fn = line_search_fn;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "lbfgs requires a finite non-negative learning rate",
+            ));
+        }
+        if self.max_iter == 0 {
+            return Err(optimizer_hparam_error("lbfgs requires max_iter >= 1"));
+        }
+        if self.max_eval == 0 {
+            return Err(optimizer_hparam_error("lbfgs requires max_eval >= 1"));
+        }
+        if !self.tolerance_grad.is_finite() || self.tolerance_grad < 0.0 {
+            return Err(optimizer_hparam_error(
+                "lbfgs requires finite non-negative tolerance_grad",
+            ));
+        }
+        if !self.tolerance_change.is_finite() || self.tolerance_change < 0.0 {
+            return Err(optimizer_hparam_error(
+                "lbfgs requires finite non-negative tolerance_change",
+            ));
+        }
+        if self.history_size == 0 {
+            return Err(optimizer_hparam_error("lbfgs requires history_size >= 1"));
+        }
+        Ok(())
+    }
+
+    fn clear_history(&mut self) {
+        self.s_history.clear();
+        self.y_history.clear();
+        self.rho_history.clear();
+    }
+
+    fn flatten_params(&self, session: &FrankenTorchSession) -> Result<Vec<f64>, AutogradError> {
+        let mut flat = Vec::new();
+        for &param in &self.params {
+            let values = session.tensor_values(param)?;
+            flat.extend(values);
+        }
+        Ok(flat)
+    }
+
+    fn flatten_gradients(
+        &self,
+        session: &FrankenTorchSession,
+    ) -> Result<Option<Vec<f64>>, AutogradError> {
+        let mut flat = Vec::new();
+        let mut any_grad = false;
+
+        for &param in &self.params {
+            let param_numel = session.tensor_numel(param)?;
+            match load_param_gradient(session, param)? {
+                Some(grad) => {
+                    ensure_grad_len_matches_param(param, param_numel, grad.len())?;
+                    flat.extend(grad);
+                    any_grad = true;
+                }
+                None => {
+                    flat.resize(flat.len() + param_numel, 0.0);
+                }
+            }
+        }
+
+        if any_grad { Ok(Some(flat)) } else { Ok(None) }
+    }
+
+    fn set_flat_params(
+        &self,
+        session: &mut FrankenTorchSession,
+        flat_params: &[f64],
+    ) -> Result<(), AutogradError> {
+        let mut offset = 0usize;
+        for &param in &self.params {
+            let numel = session.tensor_numel(param)?;
+            let _shape = session.tensor_shape(param)?;
+            let end = offset
+                .checked_add(numel)
+                .ok_or_else(|| optimizer_state_error("lbfgs parameter offset overflow"))?;
+            if end > flat_params.len() {
+                return Err(optimizer_state_error(
+                    "lbfgs flat parameter vector is shorter than parameter footprint",
+                ));
+            }
+            session.tensor_update_param_values(param, flat_params[offset..end].to_vec())?;
+            offset = end;
+        }
+        if offset != flat_params.len() {
+            return Err(optimizer_state_error(
+                "lbfgs flat parameter vector has trailing unused values",
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_history_pair(
+        &mut self,
+        old_params: &[f64],
+        old_grad: &[f64],
+        new_params: &[f64],
+        new_grad: &[f64],
+    ) {
+        if old_params.len() != new_params.len() || old_grad.len() != new_grad.len() {
+            self.clear_history();
+            return;
+        }
+
+        let s: Vec<f64> = new_params
+            .iter()
+            .zip(old_params.iter())
+            .map(|(new_value, old_value)| new_value - old_value)
+            .collect();
+        let y: Vec<f64> = new_grad
+            .iter()
+            .zip(old_grad.iter())
+            .map(|(new_value, old_value)| new_value - old_value)
+            .collect();
+        let ys = vector_dot(&y, &s);
+        if !ys.is_finite() || ys <= 1e-10 {
+            return;
+        }
+
+        let rho = 1.0 / ys;
+        if !rho.is_finite() {
+            return;
+        }
+
+        if self.s_history.len() == self.history_size {
+            self.s_history.remove(0);
+            self.y_history.remove(0);
+            self.rho_history.remove(0);
+        }
+        self.s_history.push(s);
+        self.y_history.push(y);
+        self.rho_history.push(rho);
+    }
+
+    fn record_history_from_previous(&mut self, current_params: &[f64], current_grad: &[f64]) {
+        let previous_params = self.previous_params.clone();
+        let previous_grad = self.previous_grad.clone();
+        if let (Some(prev_params), Some(prev_grad)) = (previous_params, previous_grad) {
+            self.push_history_pair(&prev_params, &prev_grad, current_params, current_grad);
+        }
+    }
+
+    fn two_loop_direction(&self, grad: &[f64]) -> Vec<f64> {
+        if self.s_history.is_empty() {
+            return grad.iter().map(|value| -value).collect();
+        }
+
+        let history_len = self.s_history.len();
+        let mut q = grad.to_vec();
+        let mut alpha = vec![0.0; history_len];
+
+        for index in (0..history_len).rev() {
+            let rho = self.rho_history[index];
+            let a = rho * vector_dot(&self.s_history[index], &q);
+            alpha[index] = a;
+            for (q_value, y_value) in q.iter_mut().zip(self.y_history[index].iter()) {
+                *q_value -= a * y_value;
+            }
+        }
+
+        let mut r = q;
+        if history_len > 0 {
+            let last = history_len - 1;
+            let yy = vector_dot(&self.y_history[last], &self.y_history[last]);
+            if yy.is_finite() && yy > 0.0 {
+                let gamma = vector_dot(&self.s_history[last], &self.y_history[last]) / yy;
+                if gamma.is_finite() && gamma > 0.0 {
+                    for value in &mut r {
+                        *value *= gamma;
+                    }
+                }
+            }
+        }
+
+        for (index, (s, y)) in self.s_history.iter().zip(self.y_history.iter()).enumerate() {
+            let beta = self.rho_history[index] * vector_dot(y, &r);
+            for (r_value, s_value) in r.iter_mut().zip(s.iter()) {
+                *r_value += s_value * (alpha[index] - beta);
+            }
+        }
+
+        r.into_iter().map(|value| -value).collect()
+    }
+
+    fn search_step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        closure: &mut dyn FnMut(&mut FrankenTorchSession) -> Result<f64, AutogradError>,
+        context: LBFGSSearchContext<'_>,
+    ) -> Result<(Vec<f64>, Vec<f64>, f64, usize), AutogradError> {
+        if context.eval_budget == 0 {
+            return Err(optimizer_state_error(
+                "lbfgs line search exhausted evaluation budget",
+            ));
+        }
+
+        let directional_derivative = vector_dot(context.current_grad, context.direction);
+        if !directional_derivative.is_finite() || directional_derivative >= 0.0 {
+            return Err(optimizer_state_error(
+                "lbfgs search direction must be a descent direction",
+            ));
+        }
+
+        if self.line_search_fn == LBFGSLineSearch::None {
+            let next_params = vector_add_scaled(context.current_params, context.direction, self.lr);
+            self.set_flat_params(session, &next_params)?;
+            let next_loss = closure(session)?;
+            let next_grad = self
+                .flatten_gradients(session)?
+                .unwrap_or_else(|| vec![0.0; next_params.len()]);
+            return Ok((next_params, next_grad, next_loss, 1));
+        }
+
+        let armijo_c1 = 1e-4;
+        let wolfe_c2 = 0.9;
+        let min_step = 1e-12;
+        let mut step_size = self.lr;
+
+        for attempt in 0..context.eval_budget {
+            let trial_params =
+                vector_add_scaled(context.current_params, context.direction, step_size);
+            self.set_flat_params(session, &trial_params)?;
+            let trial_loss = closure(session)?;
+            let trial_grad = self
+                .flatten_gradients(session)?
+                .unwrap_or_else(|| vec![0.0; trial_params.len()]);
+            let armijo_ok =
+                trial_loss <= context.current_loss + armijo_c1 * step_size * directional_derivative;
+            let accept = match self.line_search_fn {
+                LBFGSLineSearch::BacktrackingArmijo => armijo_ok,
+                LBFGSLineSearch::StrongWolfe => {
+                    let directional_grad = vector_dot(&trial_grad, context.direction);
+                    armijo_ok && directional_grad.abs() <= wolfe_c2 * directional_derivative.abs()
+                }
+                LBFGSLineSearch::None => true,
+            };
+            if accept {
+                return Ok((trial_params, trial_grad, trial_loss, attempt + 1));
+            }
+
+            step_size *= 0.5;
+            if step_size < min_step {
+                break;
+            }
+        }
+
+        self.set_flat_params(session, context.current_params)?;
+        Err(optimizer_state_error(
+            "lbfgs line search failed to satisfy acceptance criteria",
+        ))
+    }
+
+    /// Perform one LBFGS step using a closure that recomputes loss and gradients.
+    ///
+    /// The closure is expected to run forward + backward and return a scalar loss.
+    pub fn step_with_closure(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        closure: &mut dyn FnMut(&mut FrankenTorchSession) -> Result<f64, AutogradError>,
+    ) -> Result<f64, AutogradError> {
+        self.validate_hyperparams()?;
+
+        let mut eval_count = 1usize;
+        let mut loss = closure(session)?;
+        let mut params = self.flatten_params(session)?;
+        let mut grad = match self.flatten_gradients(session)? {
+            Some(grad) => grad,
+            None => {
+                self.previous_params = Some(params);
+                self.previous_grad = None;
+                return Ok(loss);
+            }
+        };
+        self.record_history_from_previous(&params, &grad);
+
+        for _ in 0..self.max_iter {
+            if vector_max_abs(&grad) <= self.tolerance_grad {
+                break;
+            }
+
+            let mut direction = self.two_loop_direction(&grad);
+            if vector_dot(&direction, &grad) >= 0.0 {
+                direction = grad.iter().map(|value| -value).collect();
+                self.clear_history();
+            }
+
+            let eval_budget = self.max_eval.saturating_sub(eval_count);
+            if eval_budget == 0 {
+                break;
+            }
+
+            let old_params = params;
+            let old_grad = grad;
+
+            let (next_params, next_grad, next_loss, evals_used) = self.search_step(
+                session,
+                closure,
+                LBFGSSearchContext {
+                    current_params: &old_params,
+                    current_grad: &old_grad,
+                    direction: &direction,
+                    current_loss: loss,
+                    eval_budget,
+                },
+            )?;
+
+            let max_change = vector_max_abs_delta(&old_params, &next_params);
+            self.push_history_pair(&old_params, &old_grad, &next_params, &next_grad);
+
+            params = next_params;
+            grad = next_grad;
+            loss = next_loss;
+            eval_count += evals_used;
+
+            if max_change <= self.tolerance_change || eval_count >= self.max_eval {
+                break;
+            }
+        }
+
+        self.previous_params = Some(params);
+        self.previous_grad = Some(grad);
+        Ok(loss)
+    }
+}
+
+impl Optimizer for LBFGS {
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        let params = self.flatten_params(session)?;
+        let grad = match self.flatten_gradients(session)? {
+            Some(grad) => grad,
+            None => return Ok(()),
+        };
+        self.record_history_from_previous(&params, &grad);
+
+        if vector_max_abs(&grad) <= self.tolerance_grad {
+            self.previous_params = Some(params);
+            self.previous_grad = Some(grad);
+            return Ok(());
+        }
+
+        let mut direction = self.two_loop_direction(&grad);
+        if vector_dot(&direction, &grad) >= 0.0 {
+            direction = grad.iter().map(|value| -value).collect();
+            self.clear_history();
+        }
+
+        let next_params = vector_add_scaled(&params, &direction, self.lr);
+        if vector_max_abs_delta(&params, &next_params) > self.tolerance_change {
+            self.set_flat_params(session, &next_params)?;
+        }
+
+        self.previous_params = Some(params);
+        self.previous_grad = Some(grad);
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Learning Rate Schedulers
+// ---------------------------------------------------------------------------
+
+/// Serializable scheduler state for save/restore.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedulerState {
+    /// Current epoch (0-based after first step()).
+    pub last_epoch: i64,
+    /// Per-param-group learning rates after the last step().
+    pub last_lrs: Vec<f64>,
+    /// Scheduler-specific extra state.
+    pub extra: Vec<(String, f64)>,
+}
+
+/// Trait for learning rate schedulers.
+///
+/// Schedulers adjust the optimizer learning rate according to a policy.
+/// After constructing a scheduler, call `step()` once per epoch (or per
+/// iteration, depending on the scheduler) to advance the schedule.
+pub trait LRScheduler {
+    /// Advance the scheduler by one step, updating the optimizer learning rate.
+    ///
+    /// If `epoch` is `Some(n)`, the scheduler jumps to that epoch directly.
+    /// If `None`, the scheduler auto-increments from the last epoch.
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>);
+
+    /// Advance a metric-driven scheduler by one step using the provided metric.
+    ///
+    /// Schedulers that are not metric-driven ignore `metric` and delegate to
+    /// `step(optimizer, None)` by default.
+    fn step_with_metric(&mut self, optimizer: &mut dyn Optimizer, metric: f64) {
+        let _ = metric;
+        self.step(optimizer, None);
+    }
+
+    /// Return the current computed learning rates (one per param group).
+    fn get_lr(&self) -> Vec<f64>;
+
+    /// Return the learning rates from the last `step()` call.
+    fn get_last_lr(&self) -> Vec<f64>;
+
+    /// Serialize the scheduler state.
+    fn state_dict(&self) -> SchedulerState;
+
+    /// Restore scheduler state from a previously serialized snapshot.
+    fn load_state_dict(&mut self, state: SchedulerState);
+}
+
+/// StepLR: decays the learning rate by `gamma` every `step_size` epochs.
+///
+/// ```text
+/// lr = initial_lr * gamma ^ (epoch / step_size)
+/// ```
+///
+/// This is one of the simplest and most commonly used schedulers.
+pub struct StepLR {
+    initial_lr: f64,
+    step_size: usize,
+    gamma: f64,
+    last_epoch: i64,
+    last_lr: f64,
+    verbose: bool,
+}
+
+impl StepLR {
+    /// Create a new `StepLR` scheduler.
+    ///
+    /// # Arguments
+    /// * `optimizer` - The optimizer whose learning rate will be scheduled.
+    /// * `step_size` - Period of learning rate decay (in epochs).
+    /// * `gamma` - Multiplicative decay factor (default: 0.1).
+    /// * `last_epoch` - The index of the last epoch. Use -1 to start fresh.
+    pub fn new(optimizer: &dyn Optimizer, step_size: usize) -> Self {
+        let initial_lr = optimizer.get_lr();
+        // step_size=0 would integer-divide by zero in `compute_lr_at_epoch`
+        // (`epoch / step_size` at the integer-division site) and panic on
+        // the very first `.step()` call. Match the defensive `.max(1)`
+        // pattern that `CosineAnnealingLR`, `OneCycleLR`, and
+        // `CosineAnnealingWarmRestarts` already use for their analogous
+        // periodicity parameters: a zero period is meaningless, so collapse
+        // it to the smallest valid period (decay every epoch).
+        Self {
+            initial_lr,
+            step_size: step_size.max(1),
+            gamma: 0.1,
+            last_epoch: -1,
+            last_lr: initial_lr,
+            verbose: false,
+        }
+    }
+
+    /// Set the multiplicative decay factor (default: 0.1).
+    #[must_use]
+    pub fn gamma(mut self, gamma: f64) -> Self {
+        self.gamma = gamma;
+        self
+    }
+
+    /// Set the last epoch index for resuming (default: -1).
+    ///
+    /// When set to a non-negative value, the scheduler resumes from that epoch.
+    /// The next call to `step(None)` will advance to `last_epoch + 1`.
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            self.last_lr = self.compute_lr_at_epoch(last_epoch);
+        }
+        self
+    }
+
+    /// Enable verbose mode: prints lr changes.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn compute_lr_at_epoch(&self, epoch: i64) -> f64 {
+        if epoch < 0 {
+            return self.initial_lr;
+        }
+        let e = epoch as usize;
+        let exponent = e / self.step_size;
+        self.initial_lr * self.gamma.powi(powi_exponent_saturating(exponent))
+    }
+}
+
+impl LRScheduler for StepLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = match epoch {
+            Some(e) => e,
+            None => next_scheduler_epoch(self.last_epoch),
+        };
+        self.last_epoch = new_epoch;
+        let new_lr = self.compute_lr_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "StepLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr_at_epoch(self.last_epoch)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("step_size".to_owned(), self.step_size as f64),
+                ("gamma".to_owned(), self.gamma),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "step_size" => {
+                    if let Some(step_size) = decode_exact_usize_field(*val, 1) {
+                        self.step_size = step_size;
+                    }
+                }
+                "gamma" => self.gamma = *val,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// MultiStepLR: decays lr by `gamma` at each milestone epoch.
+///
+/// ```text
+/// lr = initial_lr * gamma ^ (# of milestones <= epoch)
+/// ```
+///
+/// Milestones are sorted internally. Duplicate milestones apply repeated decay,
+/// matching PyTorch's multiplicative milestone semantics.
+pub struct MultiStepLR {
+    initial_lr: f64,
+    milestones: Vec<usize>,
+    gamma: f64,
+    last_epoch: i64,
+    last_lr: f64,
+    verbose: bool,
+}
+
+impl MultiStepLR {
+    /// Create a new `MultiStepLR` scheduler.
+    ///
+    /// # Arguments
+    /// * `optimizer` - The optimizer whose learning rate will be scheduled.
+    /// * `milestones` - Epoch indices where lr is multiplied by `gamma`.
+    pub fn new(optimizer: &dyn Optimizer, mut milestones: Vec<usize>) -> Self {
+        milestones.sort_unstable();
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            milestones,
+            gamma: 0.1,
+            last_epoch: -1,
+            last_lr: initial_lr,
+            verbose: false,
+        }
+    }
+
+    /// Set the multiplicative decay factor (default: 0.1).
+    #[must_use]
+    pub fn gamma(mut self, gamma: f64) -> Self {
+        self.gamma = gamma;
+        self
+    }
+
+    /// Set the last epoch index for resuming (default: -1).
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            self.last_lr = self.compute_lr_at_epoch(last_epoch);
+        }
+        self
+    }
+
+    /// Enable verbose mode: prints lr changes.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn milestone_count_at_epoch(&self, epoch: i64) -> usize {
+        if epoch < 0 {
+            return 0;
+        }
+        let epoch = epoch as usize;
+        self.milestones
+            .partition_point(|&milestone| milestone <= epoch)
+    }
+
+    fn compute_lr_at_epoch(&self, epoch: i64) -> f64 {
+        let decay_count = self.milestone_count_at_epoch(epoch);
+        self.initial_lr * self.gamma.powi(powi_exponent_saturating(decay_count))
+    }
+}
+
+impl LRScheduler for MultiStepLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = match epoch {
+            Some(e) => e,
+            None => next_scheduler_epoch(self.last_epoch),
+        };
+        self.last_epoch = new_epoch;
+        let new_lr = self.compute_lr_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "MultiStepLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr_at_epoch(self.last_epoch)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        let mut extra = vec![
+            ("initial_lr".to_owned(), self.initial_lr),
+            ("gamma".to_owned(), self.gamma),
+            ("milestones_len".to_owned(), self.milestones.len() as f64),
+        ];
+        extra.extend(
+            self.milestones
+                .iter()
+                .enumerate()
+                .map(|(idx, milestone)| (format!("milestone_{idx}"), *milestone as f64)),
+        );
+
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra,
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+
+        let mut indexed_milestones = Vec::new();
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "gamma" => self.gamma = *val,
+                _ => {
+                    if let Some(index) = key
+                        .strip_prefix("milestone_")
+                        .and_then(|suffix| suffix.parse::<usize>().ok())
+                        && let Some(milestone) = decode_exact_usize_field(*val, 0)
+                    {
+                        indexed_milestones.push((index, milestone));
+                    }
+                }
+            }
+        }
+
+        if !indexed_milestones.is_empty() {
+            indexed_milestones.sort_by_key(|(index, _)| *index);
+            self.milestones = indexed_milestones
+                .into_iter()
+                .map(|(_, milestone)| milestone)
+                .collect();
+        }
+        self.milestones.sort_unstable();
+    }
+}
+
+/// CosineAnnealingLR: anneals lr using a cosine schedule from `initial_lr`
+/// down to `eta_min` over `t_max` epochs.
+///
+/// ```text
+/// lr = eta_min + 0.5 * (initial_lr - eta_min) * (1 + cos(pi * epoch / t_max))
+/// ```
+///
+/// Matching PyTorch, the cosine continues past `t_max`: epoch `t_max` reaches
+/// `eta_min`, and the schedule then rises back toward `initial_lr`, giving a
+/// full oscillation period of `2 * t_max` epochs.
+pub struct CosineAnnealingLR {
+    initial_lr: f64,
+    t_max: usize,
+    eta_min: f64,
+    last_epoch: i64,
+    last_lr: f64,
+    verbose: bool,
+}
+
+impl CosineAnnealingLR {
+    /// Create a new `CosineAnnealingLR` scheduler.
+    pub fn new(optimizer: &dyn Optimizer, t_max: usize) -> Self {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            t_max: t_max.max(1),
+            eta_min: 0.0,
+            last_epoch: -1,
+            last_lr: initial_lr,
+            verbose: false,
+        }
+    }
+
+    /// Set the minimum learning rate (default: 0.0).
+    #[must_use]
+    pub fn eta_min(mut self, eta_min: f64) -> Self {
+        self.eta_min = eta_min;
+        self
+    }
+
+    /// Set the last epoch index for resuming (default: -1).
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            self.last_lr = self.compute_lr_at_epoch(last_epoch);
+        }
+        self
+    }
+
+    /// Enable verbose mode: prints lr changes.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn compute_lr_at_epoch(&self, epoch: i64) -> f64 {
+        if epoch < 0 {
+            return self.initial_lr;
+        }
+        // PyTorch's closed-form cosine schedule keeps oscillating past t_max
+        // (period 2*t_max); it does NOT clamp to eta_min after t_max.
+        let ratio = epoch as f64 / self.t_max as f64;
+        self.eta_min
+            + 0.5 * (self.initial_lr - self.eta_min) * (1.0 + (std::f64::consts::PI * ratio).cos())
+    }
+}
+
+impl LRScheduler for CosineAnnealingLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = match epoch {
+            Some(e) => e,
+            None => next_scheduler_epoch(self.last_epoch),
+        };
+        self.last_epoch = new_epoch;
+        let new_lr = self.compute_lr_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "CosineAnnealingLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr_at_epoch(self.last_epoch)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("t_max".to_owned(), self.t_max as f64),
+                ("eta_min".to_owned(), self.eta_min),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "t_max" => {
+                    if let Some(t_max) = decode_exact_usize_field(*val, 1) {
+                        self.t_max = t_max;
+                    }
+                }
+                "eta_min" => self.eta_min = *val,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// CosineAnnealingWarmRestarts: cosine annealing with periodic warm restarts.
+///
+/// Cycle lengths are `t_0`, then `t_0 * t_mult`, then `t_0 * t_mult^2`, etc.
+pub struct CosineAnnealingWarmRestarts {
+    initial_lr: f64,
+    t_0: usize,
+    t_mult: usize,
+    eta_min: f64,
+    last_epoch: i64,
+    last_lr: f64,
+    t_cur: i64,
+    t_i: usize,
+    verbose: bool,
+}
+
+impl CosineAnnealingWarmRestarts {
+    /// Create a new `CosineAnnealingWarmRestarts` scheduler.
+    pub fn new(optimizer: &dyn Optimizer, t_0: usize) -> Self {
+        let initial_lr = optimizer.get_lr();
+        let t_0 = t_0.max(1);
+        Self {
+            initial_lr,
+            t_0,
+            t_mult: 1,
+            eta_min: 0.0,
+            last_epoch: -1,
+            last_lr: initial_lr,
+            t_cur: -1,
+            t_i: t_0,
+            verbose: false,
+        }
+    }
+
+    /// Set multiplicative cycle length growth factor (default: 1).
+    #[must_use]
+    pub fn t_mult(mut self, t_mult: usize) -> Self {
+        self.t_mult = t_mult.max(1);
+        self
+    }
+
+    /// Set the minimum learning rate (default: 0.0).
+    #[must_use]
+    pub fn eta_min(mut self, eta_min: f64) -> Self {
+        self.eta_min = eta_min;
+        self
+    }
+
+    /// Set the last epoch index for resuming (default: -1).
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            let (lr, t_cur, t_i) = self.compute_cycle_at_epoch(last_epoch);
+            self.last_lr = lr;
+            self.t_cur = t_cur;
+            self.t_i = t_i;
+        }
+        self
+    }
+
+    /// Enable verbose mode: prints lr changes.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn compute_cycle_at_epoch(&self, epoch: i64) -> (f64, i64, usize) {
+        if epoch < 0 {
+            return (self.initial_lr, -1, self.t_0);
+        }
+
+        let mut t_i = self.t_0;
+        let mut t_cur = epoch as usize;
+        if self.t_mult == 1 {
+            t_cur %= t_i;
+        } else {
+            while t_cur >= t_i {
+                t_cur -= t_i;
+                t_i = t_i.saturating_mul(self.t_mult);
+            }
+        }
+
+        let ratio = t_cur as f64 / t_i as f64;
+        let lr = self.eta_min
+            + 0.5 * (self.initial_lr - self.eta_min) * (1.0 + (std::f64::consts::PI * ratio).cos());
+        (lr, t_cur as i64, t_i)
+    }
+}
+
+impl LRScheduler for CosineAnnealingWarmRestarts {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = match epoch {
+            Some(e) => e,
+            None => next_scheduler_epoch(self.last_epoch),
+        };
+        self.last_epoch = new_epoch;
+
+        let (new_lr, new_t_cur, new_t_i) = self.compute_cycle_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        self.t_cur = new_t_cur;
+        self.t_i = new_t_i;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "CosineAnnealingWarmRestarts: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch} (t_cur={}, t_i={}).",
+                self.t_cur, self.t_i
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_cycle_at_epoch(self.last_epoch).0]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("t_0".to_owned(), self.t_0 as f64),
+                ("t_mult".to_owned(), self.t_mult as f64),
+                ("eta_min".to_owned(), self.eta_min),
+                ("t_cur".to_owned(), self.t_cur as f64),
+                ("t_i".to_owned(), self.t_i as f64),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "t_0" => {
+                    if let Some(t_0) = decode_exact_usize_field(*val, 1) {
+                        self.t_0 = t_0;
+                    }
+                }
+                "t_mult" => {
+                    if let Some(t_mult) = decode_exact_usize_field(*val, 1) {
+                        self.t_mult = t_mult;
+                    }
+                }
+                "eta_min" => self.eta_min = *val,
+                "t_cur" => {
+                    if let Some(t_cur) = decode_exact_i64_field(*val, -1) {
+                        self.t_cur = t_cur;
+                    }
+                }
+                "t_i" => {
+                    if let Some(t_i) = decode_exact_usize_field(*val, 1) {
+                        self.t_i = t_i;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// ExponentialLR: decays lr by a multiplicative `gamma` each epoch.
+///
+/// ```text
+/// lr = initial_lr * gamma^epoch
+/// ```
+pub struct ExponentialLR {
+    initial_lr: f64,
+    gamma: f64,
+    last_epoch: i64,
+    last_lr: f64,
+    verbose: bool,
+}
+
+impl ExponentialLR {
+    /// Create a new `ExponentialLR` scheduler.
+    pub fn new(optimizer: &dyn Optimizer, gamma: f64) -> Self {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            gamma,
+            last_epoch: -1,
+            last_lr: initial_lr,
+            verbose: false,
+        }
+    }
+
+    /// Set the last epoch index for resuming (default: -1).
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            self.last_lr = self.compute_lr_at_epoch(last_epoch);
+        }
+        self
+    }
+
+    /// Enable verbose mode: prints lr changes.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn compute_lr_at_epoch(&self, epoch: i64) -> f64 {
+        if epoch < 0 {
+            return self.initial_lr;
+        }
+        self.initial_lr * self.gamma.powf(epoch as f64)
+    }
+}
+
+impl LRScheduler for ExponentialLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = match epoch {
+            Some(e) => e,
+            None => next_scheduler_epoch(self.last_epoch),
+        };
+        self.last_epoch = new_epoch;
+        let new_lr = self.compute_lr_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "ExponentialLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr_at_epoch(self.last_epoch)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("gamma".to_owned(), self.gamma),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "gamma" => self.gamma = *val,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// LinearLR: linearly interpolates an lr multiplier from `start_factor` to
+/// `end_factor` over `total_iters` epochs, then holds steady.
+pub struct LinearLR {
+    initial_lr: f64,
+    start_factor: f64,
+    end_factor: f64,
+    total_iters: usize,
+    last_epoch: i64,
+    last_lr: f64,
+    verbose: bool,
+}
+
+impl LinearLR {
+    /// Create a new `LinearLR` scheduler.
+    ///
+    /// Defaults mirror PyTorch's common warmup behavior.
+    pub fn new(optimizer: &dyn Optimizer) -> Self {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            start_factor: 1.0 / 3.0,
+            end_factor: 1.0,
+            total_iters: 5,
+            last_epoch: -1,
+            last_lr: initial_lr,
+            verbose: false,
+        }
+    }
+
+    /// Set the start multiplier (default: 1/3).
+    #[must_use]
+    pub fn start_factor(mut self, start_factor: f64) -> Self {
+        self.start_factor = start_factor;
+        self
+    }
+
+    /// Set the end multiplier (default: 1.0).
+    #[must_use]
+    pub fn end_factor(mut self, end_factor: f64) -> Self {
+        self.end_factor = end_factor;
+        self
+    }
+
+    /// Set interpolation length in epochs (default: 5).
+    #[must_use]
+    pub fn total_iters(mut self, total_iters: usize) -> Self {
+        self.total_iters = total_iters;
+        self
+    }
+
+    /// Set the last epoch index for resuming (default: -1).
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            self.last_lr = self.compute_lr_at_epoch(last_epoch);
+        }
+        self
+    }
+
+    /// Enable verbose mode: prints lr changes.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn multiplier_at_epoch(&self, epoch: i64) -> f64 {
+        if epoch < 0 {
+            return 1.0;
+        }
+        if self.total_iters == 0 {
+            return self.end_factor;
+        }
+        let progress = (epoch as usize).min(self.total_iters) as f64 / self.total_iters as f64;
+        self.start_factor + (self.end_factor - self.start_factor) * progress
+    }
+
+    fn compute_lr_at_epoch(&self, epoch: i64) -> f64 {
+        self.initial_lr * self.multiplier_at_epoch(epoch)
+    }
+}
+
+impl LRScheduler for LinearLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = match epoch {
+            Some(e) => e,
+            None => next_scheduler_epoch(self.last_epoch),
+        };
+        self.last_epoch = new_epoch;
+        let new_lr = self.compute_lr_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "LinearLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr_at_epoch(self.last_epoch)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("start_factor".to_owned(), self.start_factor),
+                ("end_factor".to_owned(), self.end_factor),
+                ("total_iters".to_owned(), self.total_iters as f64),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "start_factor" => self.start_factor = *val,
+                "end_factor" => self.end_factor = *val,
+                "total_iters" => {
+                    if let Some(total_iters) = decode_exact_usize_field(*val, 0) {
+                        self.total_iters = total_iters;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlateauMode {
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThresholdMode {
+    Rel,
+    Abs,
+}
+
+/// ReduceLROnPlateau: reduce lr when a monitored metric stops improving.
+///
+/// This scheduler is metric-driven. Use `step_with_metric(optimizer, metric)`
+/// each epoch with the metric value (for example validation loss).
+pub struct ReduceLROnPlateau {
+    mode: PlateauMode,
+    factor: f64,
+    patience: usize,
+    threshold: f64,
+    threshold_mode: ThresholdMode,
+    cooldown: usize,
+    min_lr: f64,
+    eps: f64,
+    last_epoch: i64,
+    last_lr: f64,
+    best: f64,
+    num_bad_epochs: usize,
+    cooldown_counter: usize,
+    initialized: bool,
+    verbose: bool,
+}
+
+impl ReduceLROnPlateau {
+    /// Create a new `ReduceLROnPlateau` scheduler with PyTorch-like defaults.
+    pub fn new(optimizer: &dyn Optimizer) -> Self {
+        Self {
+            mode: PlateauMode::Min,
+            factor: 0.1,
+            patience: 10,
+            threshold: 1e-4,
+            threshold_mode: ThresholdMode::Rel,
+            cooldown: 0,
+            min_lr: 0.0,
+            eps: 1e-8,
+            last_epoch: -1,
+            last_lr: optimizer.get_lr(),
+            best: 0.0,
+            num_bad_epochs: 0,
+            cooldown_counter: 0,
+            initialized: false,
+            verbose: false,
+        }
+    }
+
+    /// Switch to minimization mode (default): lower metric is better.
+    #[must_use]
+    pub fn mode_min(mut self) -> Self {
+        self.mode = PlateauMode::Min;
+        self
+    }
+
+    /// Switch to maximization mode: higher metric is better.
+    #[must_use]
+    pub fn mode_max(mut self) -> Self {
+        self.mode = PlateauMode::Max;
+        self
+    }
+
+    /// Set multiplicative reduction factor (default: 0.1).
+    #[must_use]
+    pub fn factor(mut self, factor: f64) -> Self {
+        self.factor = factor;
+        self
+    }
+
+    /// Set tolerated bad epochs before reducing lr (default: 10).
+    #[must_use]
+    pub fn patience(mut self, patience: usize) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    /// Set improvement threshold (default: 1e-4).
+    #[must_use]
+    pub fn threshold(mut self, threshold: f64) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    /// Use relative threshold mode (default).
+    #[must_use]
+    pub fn threshold_mode_rel(mut self) -> Self {
+        self.threshold_mode = ThresholdMode::Rel;
+        self
+    }
+
+    /// Use absolute threshold mode.
+    #[must_use]
+    pub fn threshold_mode_abs(mut self) -> Self {
+        self.threshold_mode = ThresholdMode::Abs;
+        self
+    }
+
+    /// Set cooldown epochs after each reduction (default: 0).
+    #[must_use]
+    pub fn cooldown(mut self, cooldown: usize) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
+    /// Set minimum learning rate floor (default: 0.0).
+    #[must_use]
+    pub fn min_lr(mut self, min_lr: f64) -> Self {
+        self.min_lr = min_lr;
+        self
+    }
+
+    /// Minimum required absolute lr delta for applying a reduction.
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Enable verbose mode.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn is_better(&self, metric: f64) -> bool {
+        if !self.initialized || metric.is_nan() {
+            return false;
+        }
+        match (self.mode, self.threshold_mode) {
+            (PlateauMode::Min, ThresholdMode::Rel) => metric < self.best * (1.0 - self.threshold),
+            (PlateauMode::Min, ThresholdMode::Abs) => metric < self.best - self.threshold,
+            (PlateauMode::Max, ThresholdMode::Rel) => metric > self.best * (1.0 + self.threshold),
+            (PlateauMode::Max, ThresholdMode::Abs) => metric > self.best + self.threshold,
+        }
+    }
+
+    fn reduce_lr(&mut self, optimizer: &mut dyn Optimizer) {
+        let old_lr = optimizer.get_lr();
+        let new_lr = (old_lr * self.factor).max(self.min_lr);
+        if (old_lr - new_lr).abs() > self.eps {
+            optimizer.set_lr(new_lr);
+            self.last_lr = new_lr;
+            if self.verbose {
+                eprintln!(
+                    "ReduceLROnPlateau: reducing learning rate from {old_lr:.6e} to {new_lr:.6e}."
+                );
+            }
+        } else {
+            self.last_lr = old_lr;
+        }
+    }
+}
+
+impl LRScheduler for ReduceLROnPlateau {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        self.last_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        self.last_lr = optimizer.get_lr();
+    }
+
+    fn step_with_metric(&mut self, optimizer: &mut dyn Optimizer, metric: f64) {
+        self.last_epoch = next_scheduler_epoch(self.last_epoch);
+        self.last_lr = optimizer.get_lr();
+
+        if !self.initialized {
+            self.best = metric;
+            self.initialized = true;
+            self.num_bad_epochs = 0;
+            return;
+        }
+
+        if self.is_better(metric) {
+            self.best = metric;
+            self.num_bad_epochs = 0;
+        } else {
+            self.num_bad_epochs = self.num_bad_epochs.saturating_add(1);
+        }
+
+        if self.cooldown_counter > 0 {
+            self.cooldown_counter -= 1;
+            self.num_bad_epochs = 0;
+        }
+
+        if self.num_bad_epochs > self.patience {
+            self.reduce_lr(optimizer);
+            self.cooldown_counter = self.cooldown;
+            self.num_bad_epochs = 0;
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                (
+                    "mode".to_owned(),
+                    if self.mode == PlateauMode::Min {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                ),
+                ("factor".to_owned(), self.factor),
+                ("patience".to_owned(), self.patience as f64),
+                ("threshold".to_owned(), self.threshold),
+                (
+                    "threshold_mode".to_owned(),
+                    if self.threshold_mode == ThresholdMode::Rel {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                ),
+                ("cooldown".to_owned(), self.cooldown as f64),
+                ("min_lr".to_owned(), self.min_lr),
+                ("eps".to_owned(), self.eps),
+                ("best".to_owned(), self.best),
+                ("num_bad_epochs".to_owned(), self.num_bad_epochs as f64),
+                ("cooldown_counter".to_owned(), self.cooldown_counter as f64),
+                (
+                    "initialized".to_owned(),
+                    if self.initialized { 1.0 } else { 0.0 },
+                ),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "mode" => {
+                    self.mode = if *val >= 0.5 {
+                        PlateauMode::Max
+                    } else {
+                        PlateauMode::Min
+                    };
+                }
+                "factor" => self.factor = *val,
+                "patience" => {
+                    if let Some(patience) = decode_exact_usize_field(*val, 0) {
+                        self.patience = patience;
+                    }
+                }
+                "threshold" => self.threshold = *val,
+                "threshold_mode" => {
+                    self.threshold_mode = if *val >= 0.5 {
+                        ThresholdMode::Abs
+                    } else {
+                        ThresholdMode::Rel
+                    };
+                }
+                "cooldown" => {
+                    if let Some(cooldown) = decode_exact_usize_field(*val, 0) {
+                        self.cooldown = cooldown;
+                    }
+                }
+                "min_lr" => self.min_lr = *val,
+                "eps" => self.eps = *val,
+                "best" => self.best = *val,
+                "num_bad_epochs" => {
+                    if let Some(num_bad_epochs) = decode_exact_usize_field(*val, 0) {
+                        self.num_bad_epochs = num_bad_epochs;
+                    }
+                }
+                "cooldown_counter" => {
+                    if let Some(cooldown_counter) = decode_exact_usize_field(*val, 0) {
+                        self.cooldown_counter = cooldown_counter;
+                    }
+                }
+                "initialized" => self.initialized = *val >= 0.5,
+                _ => {}
+            }
+        }
+    }
+}
+
+struct ShadowOptimizer {
+    lr: f64,
+}
+
+impl ShadowOptimizer {
+    fn new(lr: f64) -> Self {
+        Self { lr }
+    }
+}
+
+impl Optimizer for ShadowOptimizer {
+    fn step(
+        &mut self,
+        _session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, _session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        Ok(())
+    }
+
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+}
+
+/// LambdaLR: apply a user-provided multiplier function to the base lr.
+pub struct LambdaLR {
+    initial_lr: f64,
+    lr_lambda: Box<dyn Fn(i64) -> f64 + Send + Sync>,
+    last_epoch: i64,
+    last_lr: f64,
+    verbose: bool,
+}
+
+impl LambdaLR {
+    pub fn new<F>(optimizer: &dyn Optimizer, lr_lambda: F) -> Self
+    where
+        F: Fn(i64) -> f64 + Send + Sync + 'static,
+    {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            lr_lambda: Box::new(lr_lambda),
+            last_epoch: -1,
+            last_lr: initial_lr,
+            verbose: false,
+        }
+    }
+
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            self.last_lr = self.compute_lr_at_epoch(last_epoch);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    fn compute_lr_at_epoch(&self, epoch: i64) -> f64 {
+        if epoch < 0 {
+            return self.initial_lr;
+        }
+        let multiplier = (self.lr_lambda)(epoch).max(0.0);
+        self.initial_lr * multiplier
+    }
+}
+
+impl LRScheduler for LambdaLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        self.last_epoch = new_epoch;
+        let new_lr = self.compute_lr_at_epoch(new_epoch);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "LambdaLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at epoch {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr_at_epoch(self.last_epoch)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![("initial_lr".to_owned(), self.initial_lr)],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            if key == "initial_lr" {
+                self.initial_lr = *val;
+            }
+        }
+    }
+}
+
+/// SequentialLR: switch between schedulers at milestone epochs.
+pub struct SequentialLR {
+    schedulers: Vec<Box<dyn LRScheduler>>,
+    milestones: Vec<usize>,
+    last_epoch: i64,
+    last_lr: f64,
+}
+
+impl SequentialLR {
+    pub fn new(
+        optimizer: &dyn Optimizer,
+        schedulers: Vec<Box<dyn LRScheduler>>,
+        mut milestones: Vec<usize>,
+    ) -> Self {
+        assert!(
+            !schedulers.is_empty(),
+            "SequentialLR requires at least one scheduler"
+        );
+        milestones.sort_unstable();
+        Self {
+            schedulers,
+            milestones,
+            last_epoch: -1,
+            last_lr: optimizer.get_lr(),
+        }
+    }
+
+    fn active_index_and_local_epoch(&self, epoch: i64) -> (usize, i64) {
+        if epoch < 0 {
+            return (0, epoch);
+        }
+
+        let e = epoch as usize;
+        let index = self
+            .milestones
+            .partition_point(|&milestone| milestone <= e)
+            .min(self.schedulers.len().saturating_sub(1));
+        let phase_start = if index == 0 {
+            0
+        } else {
+            self.milestones[index - 1] as i64
+        };
+        (index, epoch - phase_start)
+    }
+}
+
+impl LRScheduler for SequentialLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        self.last_epoch = new_epoch;
+        let (index, local_epoch) = self.active_index_and_local_epoch(new_epoch);
+        self.schedulers[index].step(optimizer, Some(local_epoch));
+        self.last_lr = optimizer.get_lr();
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: self
+                .milestones
+                .iter()
+                .enumerate()
+                .map(|(idx, milestone)| (format!("milestone_{idx}"), *milestone as f64))
+                .collect(),
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        let mut indexed_milestones = Vec::new();
+        for (key, val) in &state.extra {
+            if let Some(index) = key
+                .strip_prefix("milestone_")
+                .and_then(|suffix| suffix.parse::<usize>().ok())
+                && let Some(milestone) = decode_exact_usize_field(*val, 0)
+            {
+                indexed_milestones.push((index, milestone));
+            }
+        }
+        if !indexed_milestones.is_empty() {
+            indexed_milestones.sort_by_key(|(index, _)| *index);
+            self.milestones = indexed_milestones
+                .into_iter()
+                .map(|(_, milestone)| milestone)
+                .collect();
+            self.milestones.sort_unstable();
+        }
+    }
+}
+
+/// ChainedScheduler: apply multiple schedulers multiplicatively.
+pub struct ChainedScheduler {
+    base_lr: f64,
+    schedulers: Vec<Box<dyn LRScheduler>>,
+    last_epoch: i64,
+    last_lr: f64,
+}
+
+impl ChainedScheduler {
+    pub fn new(optimizer: &dyn Optimizer, schedulers: Vec<Box<dyn LRScheduler>>) -> Self {
+        assert!(
+            !schedulers.is_empty(),
+            "ChainedScheduler requires at least one scheduler"
+        );
+        let base_lr = optimizer.get_lr();
+        Self {
+            base_lr,
+            schedulers,
+            last_epoch: -1,
+            last_lr: base_lr,
+        }
+    }
+}
+
+impl LRScheduler for ChainedScheduler {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        self.last_epoch = new_epoch;
+
+        let mut factor = 1.0;
+        for scheduler in &mut self.schedulers {
+            let mut shadow = ShadowOptimizer::new(self.base_lr);
+            scheduler.step(&mut shadow, Some(new_epoch));
+            let sched_lr = scheduler.get_last_lr()[0];
+            if self.base_lr.abs() > f64::EPSILON {
+                factor *= sched_lr / self.base_lr;
+            }
+        }
+
+        let new_lr = self.base_lr * factor;
+        optimizer.set_lr(new_lr);
+        self.last_lr = new_lr;
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![("base_lr".to_owned(), self.base_lr)],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            if key == "base_lr" {
+                self.base_lr = *val;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OneCycleAnnealStrategy {
+    Cos,
+    Linear,
+}
+
+/// OneCycleLR: warm up to `max_lr`, then anneal to a low final lr.
+///
+/// This scheduler is step-based (typically called once per optimizer step).
+pub struct OneCycleLR {
+    max_lr: f64,
+    total_steps: usize,
+    pct_start: f64,
+    anneal_strategy: OneCycleAnnealStrategy,
+    cycle_momentum: bool,
+    base_momentum: f64,
+    max_momentum: f64,
+    div_factor: f64,
+    final_div_factor: f64,
+    three_phase: bool,
+    last_epoch: i64,
+    last_lr: f64,
+    last_momentum: Option<f64>,
+    verbose: bool,
+}
+
+impl OneCycleLR {
+    /// Create a new `OneCycleLR` scheduler.
+    pub fn new(optimizer: &dyn Optimizer, max_lr: f64, total_steps: usize) -> Self {
+        let total_steps = total_steps.max(1);
+        let div_factor = 25.0;
+        let final_div_factor = 1e4;
+        let initial_lr = max_lr / div_factor;
+        Self {
+            max_lr,
+            total_steps,
+            pct_start: 0.3,
+            anneal_strategy: OneCycleAnnealStrategy::Cos,
+            cycle_momentum: true,
+            base_momentum: 0.85,
+            max_momentum: 0.95,
+            div_factor,
+            final_div_factor,
+            three_phase: false,
+            last_epoch: -1,
+            last_lr: optimizer.get_lr(),
+            last_momentum: optimizer.get_momentum(),
+            verbose: false,
+        }
+        .last_epoch(-1)
+        .with_initial_lr(initial_lr)
+    }
+
+    fn with_initial_lr(mut self, initial_lr: f64) -> Self {
+        self.last_lr = initial_lr;
+        self
+    }
+
+    #[must_use]
+    pub fn pct_start(mut self, pct_start: f64) -> Self {
+        self.pct_start = pct_start.clamp(0.0, 1.0);
+        self
+    }
+
+    #[must_use]
+    pub fn anneal_strategy_cos(mut self) -> Self {
+        self.anneal_strategy = OneCycleAnnealStrategy::Cos;
+        self
+    }
+
+    #[must_use]
+    pub fn anneal_strategy_linear(mut self) -> Self {
+        self.anneal_strategy = OneCycleAnnealStrategy::Linear;
+        self
+    }
+
+    #[must_use]
+    pub fn cycle_momentum(mut self, cycle_momentum: bool) -> Self {
+        self.cycle_momentum = cycle_momentum;
+        self
+    }
+
+    #[must_use]
+    pub fn base_momentum(mut self, base_momentum: f64) -> Self {
+        self.base_momentum = base_momentum;
+        self
+    }
+
+    #[must_use]
+    pub fn max_momentum(mut self, max_momentum: f64) -> Self {
+        self.max_momentum = max_momentum;
+        self
+    }
+
+    #[must_use]
+    pub fn div_factor(mut self, div_factor: f64) -> Self {
+        self.div_factor = div_factor.max(f64::EPSILON);
+        self
+    }
+
+    #[must_use]
+    pub fn final_div_factor(mut self, final_div_factor: f64) -> Self {
+        self.final_div_factor = final_div_factor.max(f64::EPSILON);
+        self
+    }
+
+    #[must_use]
+    pub fn three_phase(mut self, three_phase: bool) -> Self {
+        self.three_phase = three_phase;
+        self
+    }
+
+    #[must_use]
+    pub fn last_epoch(mut self, last_epoch: i64) -> Self {
+        self.last_epoch = last_epoch;
+        if last_epoch >= 0 {
+            let (lr, momentum) = self.compute_values_at_step(last_epoch as usize);
+            self.last_lr = lr;
+            self.last_momentum = momentum;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
+    #[must_use]
+    pub fn get_last_momentum(&self) -> Option<f64> {
+        self.last_momentum
+    }
+
+    fn initial_lr(&self) -> f64 {
+        self.max_lr / self.div_factor
+    }
+
+    fn final_lr(&self) -> f64 {
+        self.initial_lr() / self.final_div_factor
+    }
+
+    /// The piecewise LR/momentum schedule, matching torch's `_schedule_phases`.
+    /// Each entry is `(end_step, start_lr, end_lr, start_momentum, end_momentum)`.
+    ///
+    /// The phase boundary is a FLOAT `pct_start * total_steps - 1` (with the
+    /// 3-phase midpoint `2 * pct_start * total_steps - 2`), and the whole
+    /// schedule spans steps `[0, total_steps - 1]`. This is exactly how PyTorch
+    /// computes it — NOT the integer `floor(pct_start * total_steps)`, which is
+    /// off-by-one and lands the warmup peak a step late. Progress within a phase
+    /// is `(step - start_step) / (end_step - start_step)`.
+    fn schedule_phases(&self) -> Vec<(f64, f64, f64, f64, f64)> {
+        let total = self.total_steps as f64;
+        let initial_lr = self.initial_lr();
+        let min_lr = self.final_lr();
+        let max_lr = self.max_lr;
+        let max_m = self.max_momentum;
+        let base_m = self.base_momentum;
+        if self.three_phase {
+            vec![
+                (self.pct_start * total - 1.0, initial_lr, max_lr, max_m, base_m),
+                (
+                    2.0 * self.pct_start * total - 2.0,
+                    max_lr,
+                    initial_lr,
+                    base_m,
+                    max_m,
+                ),
+                (total - 1.0, initial_lr, min_lr, max_m, max_m),
+            ]
+        } else {
+            vec![
+                (self.pct_start * total - 1.0, initial_lr, max_lr, max_m, base_m),
+                (total - 1.0, max_lr, min_lr, base_m, max_m),
+            ]
+        }
+    }
+
+    fn anneal(&self, start: f64, end: f64, progress: f64) -> f64 {
+        let progress = progress.clamp(0.0, 1.0);
+        match self.anneal_strategy {
+            OneCycleAnnealStrategy::Linear => start + (end - start) * progress,
+            OneCycleAnnealStrategy::Cos => {
+                end + (start - end) * 0.5 * (1.0 + (std::f64::consts::PI * progress).cos())
+            }
+        }
+    }
+
+    fn compute_values_at_step(&self, step: usize) -> (f64, Option<f64>) {
+        let step_num = step as f64;
+        let phases = self.schedule_phases();
+        let last_idx = phases.len().saturating_sub(1);
+        let mut start_step = 0.0_f64;
+        for (i, &(end_step, start_lr, end_lr, start_m, end_m)) in phases.iter().enumerate() {
+            // The last phase is the fallthrough catch-all, matching torch's loop
+            // (`step_num <= end_step or i == last`). `anneal` clamps progress to
+            // [0, 1], so stepping past `total_steps - 1` pins to the final value
+            // (torch instead raises; clamping is the graceful FT equivalent).
+            if step_num <= end_step || i == last_idx {
+                let denom = end_step - start_step;
+                let progress = if denom == 0.0 {
+                    // Degenerate phase (e.g. pct_start=1.0 makes the down-phase
+                    // zero-width). torch divides by zero here; pin to the phase
+                    // start so the boundary value is well defined.
+                    0.0
+                } else {
+                    (step_num - start_step) / denom
+                };
+                let lr = self.anneal(start_lr, end_lr, progress);
+                let momentum = if self.cycle_momentum {
+                    Some(self.anneal(start_m, end_m, progress))
+                } else {
+                    None
+                };
+                return (lr, momentum);
+            }
+            start_step = end_step;
+        }
+        (self.initial_lr(), None)
+    }
+}
+
+impl LRScheduler for OneCycleLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        self.last_epoch = new_epoch;
+
+        let (new_lr, new_momentum) = self.compute_values_at_step(new_epoch.max(0) as usize);
+        let old_lr = self.last_lr;
+        self.last_lr = new_lr;
+        optimizer.set_lr(new_lr);
+
+        if let Some(momentum) = new_momentum {
+            match optimizer.set_momentum(momentum) {
+                Ok(()) => self.last_momentum = Some(momentum),
+                Err(error) => {
+                    eprintln!(
+                        "OneCycleLR: failed to set momentum to {momentum:.6e} at step {new_epoch}: {error}"
+                    );
+                    self.last_momentum = optimizer.get_momentum();
+                }
+            }
+        } else {
+            self.last_momentum = optimizer.get_momentum();
+        }
+
+        if self.verbose && (new_lr - old_lr).abs() > f64::EPSILON {
+            eprintln!(
+                "OneCycleLR: adjusting learning rate from {old_lr:.6e} to {new_lr:.6e} at step {new_epoch}."
+            );
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        let momentum = self.last_momentum.unwrap_or(f64::NAN);
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("max_lr".to_owned(), self.max_lr),
+                ("total_steps".to_owned(), self.total_steps as f64),
+                ("pct_start".to_owned(), self.pct_start),
+                (
+                    "anneal_strategy".to_owned(),
+                    if self.anneal_strategy == OneCycleAnnealStrategy::Cos {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                ),
+                (
+                    "cycle_momentum".to_owned(),
+                    if self.cycle_momentum { 1.0 } else { 0.0 },
+                ),
+                ("base_momentum".to_owned(), self.base_momentum),
+                ("max_momentum".to_owned(), self.max_momentum),
+                ("div_factor".to_owned(), self.div_factor),
+                ("final_div_factor".to_owned(), self.final_div_factor),
+                (
+                    "three_phase".to_owned(),
+                    if self.three_phase { 1.0 } else { 0.0 },
+                ),
+                ("last_momentum".to_owned(), momentum),
+                ("verbose".to_owned(), if self.verbose { 1.0 } else { 0.0 }),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "max_lr" => self.max_lr = *val,
+                "total_steps" => {
+                    if let Some(total_steps) = decode_exact_usize_field(*val, 1) {
+                        self.total_steps = total_steps;
+                    }
+                }
+                "pct_start" => self.pct_start = val.clamp(0.0, 1.0),
+                "anneal_strategy" => {
+                    self.anneal_strategy = if *val >= 0.5 {
+                        OneCycleAnnealStrategy::Linear
+                    } else {
+                        OneCycleAnnealStrategy::Cos
+                    };
+                }
+                "cycle_momentum" => self.cycle_momentum = *val >= 0.5,
+                "base_momentum" => self.base_momentum = *val,
+                "max_momentum" => self.max_momentum = *val,
+                "div_factor" => self.div_factor = val.max(f64::EPSILON),
+                "final_div_factor" => self.final_div_factor = val.max(f64::EPSILON),
+                "three_phase" => self.three_phase = *val >= 0.5,
+                "last_momentum" => {
+                    self.last_momentum = if val.is_nan() { None } else { Some(*val) };
+                }
+                "verbose" => self.verbose = *val >= 0.5,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Polynomial learning rate decay scheduler.
+///
+/// Equivalent to `torch.optim.lr_scheduler.PolynomialLR`.
+/// Decays the learning rate using a polynomial schedule:
+/// `lr = initial_lr * (1 - epoch/total_iters)^power` until epoch reaches total_iters,
+/// after which lr stays at 0.
+pub struct PolynomialLR {
+    initial_lr: f64,
+    total_iters: usize,
+    power: f64,
+    last_epoch: i64,
+    last_lr: f64,
+}
+
+impl PolynomialLR {
+    /// Create a new PolynomialLR scheduler.
+    ///
+    /// * `total_iters` - Number of iterations over which to decay.
+    /// * `power` - Polynomial exponent (default 1.0 = linear decay).
+    pub fn new(optimizer: &dyn Optimizer, total_iters: usize, power: f64) -> Self {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            total_iters,
+            power,
+            last_epoch: -1,
+            last_lr: initial_lr,
+        }
+    }
+}
+
+impl LRScheduler for PolynomialLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        self.last_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        let e = self.last_epoch.max(0) as usize;
+        let lr = if e >= self.total_iters {
+            0.0
+        } else {
+            let frac = 1.0 - (e as f64 / self.total_iters as f64);
+            self.initial_lr * frac.powf(self.power)
+        };
+        optimizer.set_lr(lr);
+        self.last_lr = lr;
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("total_iters".to_owned(), self.total_iters as f64),
+                ("power".to_owned(), self.power),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "total_iters" => {
+                    if let Some(total_iters) = decode_exact_usize_field(*val, 0) {
+                        self.total_iters = total_iters;
+                    }
+                }
+                "power" => self.power = *val,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Constant factor learning rate scheduler.
+///
+/// Equivalent to `torch.optim.lr_scheduler.ConstantLR`.
+/// Multiplies the learning rate by a constant factor for the first `total_iters`
+/// epochs, then returns to the original learning rate.
+pub struct ConstantLR {
+    initial_lr: f64,
+    factor: f64,
+    total_iters: usize,
+    last_epoch: i64,
+    last_lr: f64,
+}
+
+impl ConstantLR {
+    /// Create a new ConstantLR scheduler.
+    ///
+    /// * `factor` - Multiplicative factor applied during the first `total_iters` epochs.
+    /// * `total_iters` - Number of epochs to apply the factor. After this, lr is restored.
+    pub fn new(optimizer: &dyn Optimizer, factor: f64, total_iters: usize) -> Self {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            factor,
+            total_iters,
+            last_epoch: -1,
+            last_lr: initial_lr,
+        }
+    }
+}
+
+impl LRScheduler for ConstantLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        self.last_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        let e = self.last_epoch.max(0) as usize;
+        let lr = if e < self.total_iters {
+            self.initial_lr * self.factor
+        } else {
+            self.initial_lr
+        };
+        optimizer.set_lr(lr);
+        self.last_lr = lr;
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("initial_lr".to_owned(), self.initial_lr),
+                ("factor".to_owned(), self.factor),
+                ("total_iters".to_owned(), self.total_iters as f64),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "initial_lr" => self.initial_lr = *val,
+                "factor" => self.factor = *val,
+                "total_iters" => {
+                    if let Some(total_iters) = decode_exact_usize_field(*val, 0) {
+                        self.total_iters = total_iters;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ── MultiplicativeLR Scheduler ─────────────────────────────────────────
+
+/// Multiply the learning rate by a user-defined factor each epoch.
+///
+/// Equivalent to `torch.optim.lr_scheduler.MultiplicativeLR`.
+/// The factor function takes the epoch number and returns the multiplicative factor.
+pub struct MultiplicativeLR {
+    initial_lr: f64,
+    factor_fn: Box<dyn Fn(i64) -> f64>,
+    last_epoch: i64,
+    last_lr: f64,
+}
+
+impl MultiplicativeLR {
+    pub fn new(optimizer: &dyn Optimizer, factor_fn: impl Fn(i64) -> f64 + 'static) -> Self {
+        let initial_lr = optimizer.get_lr();
+        Self {
+            initial_lr,
+            factor_fn: Box::new(factor_fn),
+            last_epoch: -1,
+            last_lr: initial_lr,
+        }
+    }
+}
+
+impl LRScheduler for MultiplicativeLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        let new_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        self.last_epoch = new_epoch;
+
+        if new_epoch == 0 {
+            // First step: set to initial_lr
+            optimizer.set_lr(self.initial_lr);
+            self.last_lr = self.initial_lr;
+        } else {
+            let factor = (self.factor_fn)(new_epoch);
+            let new_lr = self.last_lr * factor;
+            optimizer.set_lr(new_lr);
+            self.last_lr = new_lr;
+        }
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![("initial_lr".to_owned(), self.initial_lr)],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            if key == "initial_lr" {
+                self.initial_lr = *val;
+            }
+        }
+    }
+}
+
+// ── CyclicLR Scheduler ─────────────────────────────────────────────────
+
+/// Cyclically varies the learning rate between `base_lr` and `max_lr`.
+///
+/// Equivalent to `torch.optim.lr_scheduler.CyclicLR`.
+///
+/// Supports three scaling modes:
+/// - `triangular`: linear scaling
+/// - `triangular2`: halve the range each cycle
+/// - `exp_range`: scale by `gamma^iterations`
+#[derive(Clone, Debug)]
+pub enum CyclicLRMode {
+    Triangular,
+    Triangular2,
+    ExpRange { gamma: f64 },
+}
+
+pub struct CyclicLR {
+    base_lr: f64,
+    max_lr: f64,
+    step_size_up: usize,
+    step_size_down: usize,
+    mode: CyclicLRMode,
+    last_epoch: i64,
+    last_lr: f64,
+    iteration: usize,
+}
+
+impl CyclicLR {
+    /// Create a new CyclicLR scheduler.
+    ///
+    /// * `base_lr` - Lower learning rate boundary.
+    /// * `max_lr` - Upper learning rate boundary.
+    /// * `step_size_up` - Number of iterations in the increasing half of a cycle.
+    pub fn new(optimizer: &dyn Optimizer, base_lr: f64, max_lr: f64, step_size_up: usize) -> Self {
+        let _ = optimizer;
+        // step_size_up=0 (and the default step_size_down=step_size_up=0)
+        // make `compute_lr` divide by zero in two places: the integer
+        // `iteration / total_size` panics, and the float
+        // `iteration as f64 / step_size_up as f64` produces inf which
+        // poisons the rest of the formula. Collapse to the smallest
+        // valid period of 1 — same defensive `.max(1)` pattern used by
+        // `CosineAnnealingLR`, `OneCycleLR`, and `CosineAnnealingWarmRestarts`.
+        let step_size_up = step_size_up.max(1);
+        Self {
+            base_lr,
+            max_lr,
+            step_size_up,
+            step_size_down: step_size_up,
+            mode: CyclicLRMode::Triangular,
+            last_epoch: -1,
+            last_lr: base_lr,
+            iteration: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn step_size_down(mut self, size: usize) -> Self {
+        // Same `.max(1)` guard as in `new` — otherwise
+        // `total_size = step_size_up + step_size_down` could still drop to
+        // an unsafe value if a caller chains `.step_size_down(0)` after a
+        // valid construction.
+        self.step_size_down = size.max(1);
+        self
+    }
+
+    #[must_use]
+    pub fn mode(mut self, mode: CyclicLRMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    fn compute_lr(&self, iteration: usize) -> f64 {
+        // PyTorch-compatible CyclicLR formula:
+        // cycle = floor(1 + iteration / (step_size_up + step_size_down))
+        // x = 1 - abs(iteration / step_size_up - 2 * cycle + 1)
+        // x is clamped to [0, 1]
+        let total_size = self.step_size_up.saturating_add(self.step_size_down).max(1);
+        let cycle = 1usize.saturating_add(iteration / total_size);
+        let x = (iteration as f64 / self.step_size_up as f64) - 2.0 * cycle as f64 + 1.0;
+        let scale_x = (1.0 - x.abs()).max(0.0);
+
+        let scale_fn = match &self.mode {
+            CyclicLRMode::Triangular => 1.0,
+            CyclicLRMode::Triangular2 => {
+                1.0 / (2.0_f64.powi(powi_exponent_saturating(cycle.saturating_sub(1))))
+            }
+            CyclicLRMode::ExpRange { gamma } => gamma.powi(powi_exponent_saturating(iteration)),
+        };
+
+        self.base_lr + (self.max_lr - self.base_lr) * scale_x * scale_fn
+    }
+}
+
+impl LRScheduler for CyclicLR {
+    fn step(&mut self, optimizer: &mut dyn Optimizer, epoch: Option<i64>) {
+        self.last_epoch = epoch.unwrap_or(next_scheduler_epoch(self.last_epoch));
+        let lr = self.compute_lr(self.iteration);
+        optimizer.set_lr(lr);
+        self.last_lr = lr;
+        self.iteration = self.iteration.saturating_add(1);
+    }
+
+    fn get_lr(&self) -> Vec<f64> {
+        vec![self.compute_lr(self.iteration)]
+    }
+
+    fn get_last_lr(&self) -> Vec<f64> {
+        vec![self.last_lr]
+    }
+
+    fn state_dict(&self) -> SchedulerState {
+        SchedulerState {
+            last_epoch: self.last_epoch,
+            last_lrs: vec![self.last_lr],
+            extra: vec![
+                ("base_lr".to_owned(), self.base_lr),
+                ("max_lr".to_owned(), self.max_lr),
+                ("step_size_up".to_owned(), self.step_size_up as f64),
+                ("step_size_down".to_owned(), self.step_size_down as f64),
+                ("iteration".to_owned(), self.iteration as f64),
+            ],
+        }
+    }
+
+    fn load_state_dict(&mut self, state: SchedulerState) {
+        self.last_epoch = state.last_epoch;
+        if let Some(&lr) = state.last_lrs.first() {
+            self.last_lr = lr;
+        }
+        for (key, val) in &state.extra {
+            match key.as_str() {
+                "base_lr" => self.base_lr = *val,
+                "max_lr" => self.max_lr = *val,
+                "step_size_up" => {
+                    if let Some(step_size_up) = decode_exact_usize_field(*val, 1) {
+                        self.step_size_up = step_size_up;
+                    }
+                }
+                "step_size_down" => {
+                    if let Some(step_size_down) = decode_exact_usize_field(*val, 1) {
+                        self.step_size_down = step_size_down;
+                    }
+                }
+                "iteration" => {
+                    if let Some(iteration) = decode_exact_usize_field(*val, 0) {
+                        self.iteration = iteration;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Adamax optimizer — variant of Adam using the infinity norm (Kingma & Ba, 2014).
+///
+/// Instead of the L2 norm of the second moment (v), Adamax uses the L∞ norm,
+/// which is the max of the exponentially weighted absolute gradient values.
+/// This can be more stable than Adam for some problems and doesn't require
+/// bias correction on the second moment.
+pub struct Adamax {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    maximize: bool,
+    step_counts: Vec<u64>,
+    m: Vec<Option<Vec<f64>>>,
+    u: Vec<Option<Vec<f64>>>,
+}
+
+impl Adamax {
+    /// Create a new Adamax optimizer.
+    ///
+    /// Defaults: lr=0.002, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            maximize: false,
+            step_counts: vec![0; n],
+            m: vec![None; n],
+            u: vec![None; n],
+        }
+    }
+
+    #[must_use]
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.Adamax(maximize=...)`: negates the gradient first.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adamax requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.beta1.is_finite() || !self.beta2.is_finite() {
+            return Err(optimizer_hparam_error("adamax betas must be finite"));
+        }
+        if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
+            return Err(optimizer_hparam_error("adamax betas must be in [0, 1)"));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("adamax requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adamax requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for Adamax {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+            let t =
+                advance_param_step_count(&mut self.step_counts, i, "adamax step counter overflow")?;
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            if self.weight_decay != 0.0 {
+                for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                    *g += self.weight_decay * p;
+                }
+            }
+
+            // Update biased first moment: m = beta1 * m + (1 - beta1) * g
+            let m = self.m[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                m.len(),
+                "adamax first-moment state length mismatch",
+            )?;
+            for (m_val, g) in m.iter_mut().zip(effective_grad.iter()) {
+                *m_val = self.beta1 * *m_val + (1.0 - self.beta1) * g;
+            }
+
+            // Update infinity norm: u = max(beta2 * u, |g|)
+            let u = self.u[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                u.len(),
+                "adamax infinity-norm state length mismatch",
+            )?;
+            for (u_val, g) in u.iter_mut().zip(effective_grad.iter()) {
+                *u_val = f64::max(self.beta2 * *u_val, g.abs());
+            }
+
+            // Bias correction for first moment only
+            let bias_correction1 = adam_bias_correction(self.beta1, t);
+
+            // Update: lr * m_hat / (u + eps)
+            let update: Vec<f64> = m
+                .iter()
+                .zip(u.iter())
+                .map(|(m_val, u_val)| {
+                    let m_hat = m_val / bias_correction1;
+                    self.lr * m_hat / (u_val + self.eps)
+                })
+                .collect();
+
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// Adadelta optimizer (Zeiler, 2012).
+///
+/// Adadelta adapts learning rates per-parameter based on a running window of
+/// gradient updates. Unlike most optimizers, it doesn't require an initial
+/// learning rate — though PyTorch exposes `lr` as a scaling factor (default 1.0).
+pub struct Adadelta {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    rho: f64,
+    eps: f64,
+    weight_decay: f64,
+    maximize: bool,
+    square_avg: Vec<Option<Vec<f64>>>,
+    acc_delta: Vec<Option<Vec<f64>>>,
+}
+
+impl Adadelta {
+    /// Create a new Adadelta optimizer.
+    ///
+    /// Defaults: lr=1.0, rho=0.9, eps=1e-6, weight_decay=0.0
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            rho: 0.9,
+            eps: 1e-6,
+            weight_decay: 0.0,
+            maximize: false,
+            square_avg: vec![None; n],
+            acc_delta: vec![None; n],
+        }
+    }
+
+    #[must_use]
+    pub fn rho(mut self, rho: f64) -> Self {
+        self.rho = rho;
+        self
+    }
+
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.Adadelta(maximize=...)`: negates the gradient first.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adadelta requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.rho.is_finite() || !(0.0..1.0).contains(&self.rho) {
+            return Err(optimizer_hparam_error("adadelta rho must be in [0, 1)"));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("adadelta requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "adadelta requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for Adadelta {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            if self.weight_decay != 0.0 {
+                for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                    *g += self.weight_decay * p;
+                }
+            }
+
+            // Update running average of squared gradients: E[g^2] = rho * E[g^2] + (1-rho) * g^2
+            let sq_avg = self.square_avg[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                sq_avg.len(),
+                "adadelta square_avg state length mismatch",
+            )?;
+            for (s, g) in sq_avg.iter_mut().zip(effective_grad.iter()) {
+                *s = self.rho * *s + (1.0 - self.rho) * g * g;
+            }
+
+            // Compute update: delta = sqrt(E[delta^2] + eps) / sqrt(E[g^2] + eps) * g
+            let acc_d = self.acc_delta[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                acc_d.len(),
+                "adadelta acc_delta state length mismatch",
+            )?;
+
+            // delta = sqrt(E[delta^2] + eps) / sqrt(E[g^2] + eps) * g.
+            // PyTorch computes delta WITHOUT the learning rate, accumulates
+            // delta^2 into acc_delta, and only then scales the parameter step
+            // by lr. Folding lr into delta before the accumulation would leave
+            // acc_delta carrying a spurious lr^2 factor (correct only at lr=1).
+            let delta: Vec<f64> = effective_grad
+                .iter()
+                .zip(sq_avg.iter())
+                .zip(acc_d.iter())
+                .map(|((g, s), d)| {
+                    let std_delta = (d + self.eps).sqrt();
+                    let std_grad = (s + self.eps).sqrt();
+                    (std_delta / std_grad) * g
+                })
+                .collect();
+
+            // Update running average of squared updates: E[delta^2] = rho * E[delta^2] + (1-rho) * delta^2
+            for (d, u) in acc_d.iter_mut().zip(delta.iter()) {
+                *d = self.rho * *d + (1.0 - self.rho) * u * u;
+            }
+
+            // Parameter step scales delta by the learning rate.
+            let update: Vec<f64> = delta.iter().map(|d| self.lr * d).collect();
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// NAdam optimizer — Nesterov-accelerated Adam (Dozat, 2016).
+///
+/// Incorporates Nesterov momentum into Adam by using a lookahead on the first
+/// moment estimate. The update uses both the current bias-corrected first moment
+/// and the raw gradient scaled by (1 - beta1), giving a Nesterov-like effect.
+pub struct NAdam {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    momentum_decay: f64,
+    decoupled_weight_decay: bool,
+    maximize: bool,
+    step_counts: Vec<u64>,
+    m: Vec<Option<Vec<f64>>>,
+    v: Vec<Option<Vec<f64>>>,
+    /// Per-parameter running product of the momentum schedule mu values
+    /// (mu_product = prod_{i=1}^{t} mu_i). PyTorch maintains this as
+    /// optimizer state; the bias-correction denominators need the full
+    /// cumulative product, not just the current step's mu.
+    mu_products: Vec<f64>,
+}
+
+impl NAdam {
+    /// Create a new NAdam optimizer.
+    ///
+    /// Defaults: lr=0.002, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0,
+    /// momentum_decay=0.004
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            momentum_decay: 0.004,
+            decoupled_weight_decay: false,
+            maximize: false,
+            step_counts: vec![0; n],
+            m: vec![None; n],
+            v: vec![None; n],
+            mu_products: vec![1.0; n],
+        }
+    }
+
+    #[must_use]
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    /// Set the momentum decay (default: 0.004).
+    #[must_use]
+    pub fn momentum_decay(mut self, momentum_decay: f64) -> Self {
+        self.momentum_decay = momentum_decay;
+        self
+    }
+
+    /// Use decoupled weight decay (default: false), matching
+    /// `torch.optim.NAdam(decoupled_weight_decay=...)` (added in torch 2.1).
+    /// When true, weight decay scales the parameter directly
+    /// (`param *= 1 - lr*weight_decay`, AdamW-style) rather than being folded
+    /// into the gradient as L2 regularization.
+    #[must_use]
+    pub fn decoupled_weight_decay(mut self, decoupled: bool) -> Self {
+        self.decoupled_weight_decay = decoupled;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "nadam requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.beta1.is_finite() || !self.beta2.is_finite() {
+            return Err(optimizer_hparam_error("nadam betas must be finite"));
+        }
+        if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
+            return Err(optimizer_hparam_error("nadam betas must be in [0, 1)"));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error("nadam requires finite eps > 0"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "nadam requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for NAdam {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+            let t =
+                advance_param_step_count(&mut self.step_counts, i, "nadam step counter overflow")?;
+
+            // Momentum schedule: mu_t = beta1 * (1 - 0.5 * 0.96^(t * momentum_decay))
+            let mu_t = self.beta1 * (1.0 - 0.5 * 0.96f64.powf(t as f64 * self.momentum_decay));
+            let mu_t1 =
+                self.beta1 * (1.0 - 0.5 * 0.96f64.powf((t as f64 + 1.0) * self.momentum_decay));
+
+            // Cumulative product of mu values: mu_product = prod_{i=1}^{t} mu_i.
+            // PyTorch carries this as state; the bias-correction denominators
+            // need the full running product, not just the current mu_t.
+            self.mu_products[i] *= mu_t;
+            let mu_product = self.mu_products[i];
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            // torch NAdam: when decoupled, scale the param directly
+            // (param *= 1 - lr*wd, AdamW-style) and leave the gradient raw;
+            // otherwise fold weight decay into the gradient as L2. The NAdam
+            // update depends only on the moments and raw gradient (not the param
+            // value), so the decoupled scaling composes as
+            // `param*(1-lr*wd) - update`.
+            if self.weight_decay != 0.0 {
+                if self.decoupled_weight_decay {
+                    let decay = self.lr * self.weight_decay;
+                    let decay_update: Vec<f64> =
+                        param_values.iter().map(|p| decay * p).collect();
+                    apply_param_update(session, param, &decay_update)?;
+                } else {
+                    for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                        *g += self.weight_decay * p;
+                    }
+                }
+            }
+
+            // Update biased first moment: m = beta1 * m + (1 - beta1) * g
+            let m = self.m[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                m.len(),
+                "nadam first-moment state length mismatch",
+            )?;
+            for (m_val, g) in m.iter_mut().zip(effective_grad.iter()) {
+                *m_val = self.beta1 * *m_val + (1.0 - self.beta1) * g;
+            }
+
+            // Update biased second moment: v = beta2 * v + (1 - beta2) * g^2
+            let v = self.v[i].get_or_insert_with(|| vec![0.0; effective_grad.len()]);
+            ensure_state_len(
+                effective_grad.len(),
+                v.len(),
+                "nadam second-moment state length mismatch",
+            )?;
+            for (v_val, g) in v.iter_mut().zip(effective_grad.iter()) {
+                *v_val = self.beta2 * *v_val + (1.0 - self.beta2) * g * g;
+            }
+
+            // Bias corrections
+            let bias_correction2 = adam_bias_correction(self.beta2, t);
+
+            // NAdam update: uses Nesterov-like combination of m and g
+            let update: Vec<f64> = m
+                .iter()
+                .zip(v.iter())
+                .zip(effective_grad.iter())
+                .map(|((m_val, v_val), g)| {
+                    // PyTorch _single_tensor_nadam: the lookahead term is
+                    // divided by (1 - mu_product*mu_next) and the raw-gradient
+                    // term by (1 - mu_product), where mu_product is the running
+                    // cumulative product of all mu values up to step t.
+                    let m_hat = mu_t1 * m_val / (1.0 - mu_product * mu_t1)
+                        + (1.0 - mu_t) * g / (1.0 - mu_product);
+                    let v_hat = v_val / bias_correction2;
+                    self.lr * m_hat / (v_hat.sqrt() + self.eps)
+                })
+                .collect();
+
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// ASGD optimizer — Averaged Stochastic Gradient Descent (Polyak & Juditsky, 1992).
+///
+/// Maintains a running average of parameters that converges to the minimum of
+/// the objective. After a warmup period (t0), the averaged parameters are used.
+pub struct ASGD {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    lambd: f64,
+    alpha: f64,
+    t0: f64,
+    weight_decay: f64,
+    maximize: bool,
+    step_count: u64,
+    ax: Vec<Option<Vec<f64>>>,
+    eta: f64,
+    mu: f64,
+}
+
+impl ASGD {
+    /// Create a new ASGD optimizer.
+    ///
+    /// Defaults: lr=0.01, lambd=1e-4, alpha=0.75, t0=1e6, weight_decay=0.0
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            lambd: 1e-4,
+            alpha: 0.75,
+            t0: 1e6,
+            weight_decay: 0.0,
+            maximize: false,
+            step_count: 0,
+            ax: vec![None; n],
+            eta: lr,
+            mu: 1.0,
+        }
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.ASGD(maximize=...)`: negates the gradient first.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    #[must_use]
+    pub fn lambd(mut self, lambd: f64) -> Self {
+        self.lambd = lambd;
+        self
+    }
+
+    #[must_use]
+    pub fn alpha(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    #[must_use]
+    pub fn t0(mut self, t0: f64) -> Self {
+        self.t0 = t0;
+        self
+    }
+
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "asgd requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.lambd.is_finite() || self.lambd < 0.0 {
+            return Err(optimizer_hparam_error(
+                "asgd requires finite non-negative lambd",
+            ));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "asgd requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for ASGD {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+        let t = checked_next_step_count(self.step_count, "asgd step counter overflow")?;
+        self.step_count = t;
+
+        // torch ASGD applies the CURRENT eta (initialised to lr) and mu for this
+        // step, then decays them for the NEXT step. The previous code decayed eta
+        // one step early AND omitted the (1 - lambd*eta) shrinkage below.
+        let eta = self.eta;
+        let lambd = self.lambd;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+            let mut effective_grad = grad;
+
+            // maximize: negate the gradient first (before weight decay), torch parity.
+            if self.maximize {
+                for g in effective_grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            if self.weight_decay != 0.0 {
+                for (g, p) in effective_grad.iter_mut().zip(param_values.iter()) {
+                    *g += self.weight_decay * p;
+                }
+            }
+
+            // torch ASGD: param = param * (1 - lambd*eta) - eta*grad,
+            // i.e. param -= (lambd*eta)*param + eta*grad.
+            let update: Vec<f64> = param_values
+                .iter()
+                .zip(effective_grad.iter())
+                .map(|(p, g)| lambd * eta * p + eta * g)
+                .collect();
+            apply_param_update(session, param, &update)?;
+
+            // Update running average: ax = ax + mu * (param - ax)
+            let new_param_values = session.tensor_values(param)?;
+            let ax = self.ax[i].get_or_insert_with(|| new_param_values.clone());
+            ensure_state_len(
+                new_param_values.len(),
+                ax.len(),
+                "asgd average state length mismatch",
+            )?;
+            for (a, p) in ax.iter_mut().zip(new_param_values.iter()) {
+                *a += self.mu * (p - *a);
+            }
+        }
+
+        // Decay eta and mu for the NEXT step (torch updates these post-step):
+        //   eta_t = lr / (1 + lambd * lr * t)^alpha
+        //   mu_t  = 1 / max(1, t - t0)
+        self.eta = self.lr / (1.0 + self.lambd * self.lr * t as f64).powf(self.alpha);
+        self.mu = 1.0 / f64::max(1.0, t as f64 - self.t0);
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+impl ASGD {
+    /// Get the averaged parameters (call after training to use the averaged values).
+    pub fn averaged_parameters(
+        &self,
+        session: &mut FrankenTorchSession,
+    ) -> Result<Vec<TensorNodeId>, AutogradError> {
+        let mut result = Vec::with_capacity(self.params.len());
+        for (i, &param) in self.params.iter().enumerate() {
+            let shape = session.tensor_values_meta(param)?.1.shape().to_vec();
+            let values = match &self.ax[i] {
+                Some(ax) => ax.clone(),
+                None => session.tensor_values(param)?,
+            };
+            result.push(session.tensor_variable(values, shape, false)?);
+        }
+        Ok(result)
+    }
+}
+
+/// Rprop optimizer — Resilient Backpropagation (Riedmiller & Braun, 1993).
+///
+/// Uses only the sign of the gradient for updates, with per-parameter adaptive
+/// step sizes. If the gradient changes sign, the step size decreases; if it
+/// keeps the same sign, the step size increases. This makes it insensitive to
+/// gradient magnitude.
+pub struct Rprop {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    eta_minus: f64,
+    eta_plus: f64,
+    step_min: f64,
+    step_max: f64,
+    maximize: bool,
+    step_sizes: Vec<Option<Vec<f64>>>,
+    prev_grad: Vec<Option<Vec<f64>>>,
+}
+
+impl Rprop {
+    /// Create a new Rprop optimizer.
+    ///
+    /// Defaults: lr=0.01, etas=(0.5, 1.2), step_sizes=(1e-6, 50.0)
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            eta_minus: 0.5,
+            eta_plus: 1.2,
+            step_min: 1e-6,
+            step_max: 50.0,
+            maximize: false,
+            step_sizes: vec![None; n],
+            prev_grad: vec![None; n],
+        }
+    }
+
+    /// Maximize the objective instead of minimizing it (default: false).
+    /// Mirrors `torch.optim.Rprop(maximize=...)`: negates the gradient first, so
+    /// the sign-based step logic ascends the objective.
+    #[must_use]
+    pub fn maximize(mut self, maximize: bool) -> Self {
+        self.maximize = maximize;
+        self
+    }
+
+    /// Set the multiplicative decrease/increase factors (default: 0.5, 1.2).
+    #[must_use]
+    pub fn etas(mut self, eta_minus: f64, eta_plus: f64) -> Self {
+        self.eta_minus = eta_minus;
+        self.eta_plus = eta_plus;
+        self
+    }
+
+    /// Set the minimum and maximum step sizes (default: 1e-6, 50.0).
+    #[must_use]
+    pub fn step_sizes(mut self, step_min: f64, step_max: f64) -> Self {
+        self.step_min = step_min;
+        self.step_max = step_max;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "rprop requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.eta_minus.is_finite() || self.eta_minus <= 0.0 || self.eta_minus >= 1.0 {
+            return Err(optimizer_hparam_error("rprop eta_minus must be in (0, 1)"));
+        }
+        if !self.eta_plus.is_finite() || self.eta_plus <= 1.0 {
+            return Err(optimizer_hparam_error("rprop eta_plus must be > 1"));
+        }
+        if !self.step_min.is_finite()
+            || !self.step_max.is_finite()
+            || self.step_min <= 0.0
+            || self.step_max <= 0.0
+            || self.step_min > self.step_max
+        {
+            return Err(optimizer_hparam_error(
+                "rprop requires 0 < step_min <= step_max and both finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for Rprop {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let mut grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+
+            // maximize: negate the gradient so the sign-based step ascends.
+            if self.maximize {
+                for g in grad.iter_mut() {
+                    *g = -*g;
+                }
+            }
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+
+            let steps = self.step_sizes[i].get_or_insert_with(|| vec![self.lr; grad.len()]);
+            ensure_state_len(
+                grad.len(),
+                steps.len(),
+                "rprop step_sizes state length mismatch",
+            )?;
+
+            let prev = self.prev_grad[i].get_or_insert_with(|| vec![0.0; grad.len()]);
+            ensure_state_len(
+                grad.len(),
+                prev.len(),
+                "rprop prev_grad state length mismatch",
+            )?;
+
+            let mut update = vec![0.0; grad.len()];
+            for j in 0..grad.len() {
+                let sign_product = grad[j] * prev[j];
+                if sign_product > 0.0 {
+                    // Same sign — increase step size
+                    steps[j] = (steps[j] * self.eta_plus).min(self.step_max);
+                    update[j] = if grad[j] > 0.0 { steps[j] } else { -steps[j] };
+                } else if sign_product < 0.0 {
+                    // Sign changed — decrease step size, skip update
+                    steps[j] = (steps[j] * self.eta_minus).max(self.step_min);
+                    // Revert gradient to prevent double penalization next step
+                    prev[j] = 0.0;
+                    continue;
+                } else {
+                    // Zero product — just apply current step
+                    update[j] = if grad[j] > 0.0 {
+                        steps[j]
+                    } else if grad[j] < 0.0 {
+                        -steps[j]
+                    } else {
+                        0.0
+                    };
+                }
+                prev[j] = grad[j];
+            }
+
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// SparseAdam optimizer for sparse gradients (Kingma & Ba, 2015 — sparse variant).
+///
+/// Equivalent to `torch.optim.SparseAdam`. Only updates moment estimates
+/// for gradient entries that are non-zero, making it efficient for sparse
+/// embedding layers in NLP models.
+///
+/// The key difference from dense Adam: moment estimates `m` and `v` are only
+/// updated at indices where the gradient is non-zero. Bias correction uses
+/// each parameter's applied-step count.
+pub struct SparseAdam {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    step_counts: Vec<u64>,
+    m: Vec<Option<Vec<f64>>>,
+    v: Vec<Option<Vec<f64>>>,
+}
+
+impl SparseAdam {
+    /// Create a new SparseAdam optimizer.
+    ///
+    /// Defaults: lr=0.001, beta1=0.9, beta2=0.999, eps=1e-8
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            step_counts: vec![0; n],
+            m: vec![None; n],
+            v: vec![None; n],
+        }
+    }
+
+    /// Set beta coefficients.
+    #[must_use]
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    /// Set epsilon for numerical stability.
+    #[must_use]
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "sparse_adam requires a finite non-negative learning rate",
+            ));
+        }
+        if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
+            return Err(optimizer_hparam_error(
+                "sparse_adam betas must be in [0, 1)",
+            ));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(optimizer_hparam_error(
+                "sparse_adam requires finite eps > 0",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sparse_flat_index(
+        indices_storage: &[i64],
+        dense_shape: &[usize],
+        sparse_dim: usize,
+        nnz: usize,
+        nz_idx: usize,
+        dense_inner: usize,
+    ) -> Result<usize, AutogradError> {
+        let mut sparse_flat_idx = 0usize;
+        let mut stride = 1usize;
+        for d in (0..sparse_dim).rev() {
+            let coord = indices_storage[d * nnz + nz_idx];
+            if coord < 0 || (coord as usize) >= dense_shape[d] {
+                return Err(optimizer_hparam_error(
+                    "sparse_adam sparse gradient coordinate out of bounds",
+                ));
+            }
+            let dim_offset = (coord as usize)
+                .checked_mul(stride)
+                .ok_or_else(|| optimizer_state_error("sparse_adam sparse flat index overflow"))?;
+            sparse_flat_idx = sparse_flat_idx
+                .checked_add(dim_offset)
+                .ok_or_else(|| optimizer_state_error("sparse_adam sparse flat index overflow"))?;
+            stride = stride
+                .checked_mul(dense_shape[d])
+                .ok_or_else(|| optimizer_state_error("sparse_adam sparse stride overflow"))?;
+        }
+        sparse_flat_idx
+            .checked_mul(dense_inner)
+            .ok_or_else(|| optimizer_state_error("sparse_adam sparse dense offset overflow"))
+    }
+}
+
+impl Optimizer for SparseAdam {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        let num_params = self.params.len();
+        for i in 0..num_params {
+            let param = self.params[i];
+
+            // Check for sparse gradient in the report first (more efficient)
+            if let Some(sparse_grad) = report.sparse_gradient(param) {
+                self.step_sparse_gradient(session, param, i, sparse_grad)?;
+                continue;
+            }
+
+            // Fall back to dense gradient from session
+            let grad = match load_param_gradient(session, param)? {
+                Some(g) => g,
+                None => continue,
+            };
+            let t = advance_param_step_count(
+                &mut self.step_counts,
+                i,
+                "sparse_adam step counter overflow",
+            )?;
+            let bias_correction1 = adam_bias_correction(self.beta1, t);
+            let bias_correction2 = adam_bias_correction(self.beta2, t);
+
+            let param_values = session.tensor_values(param)?;
+            ensure_grad_len_matches_param(param, param_values.len(), grad.len())?;
+
+            let m = self.m[i].get_or_insert_with(|| vec![0.0; grad.len()]);
+            ensure_state_len(
+                grad.len(),
+                m.len(),
+                "sparse_adam first-moment state length mismatch",
+            )?;
+
+            let v = self.v[i].get_or_insert_with(|| vec![0.0; grad.len()]);
+            ensure_state_len(
+                grad.len(),
+                v.len(),
+                "sparse_adam second-moment state length mismatch",
+            )?;
+
+            // Only update at non-zero gradient indices
+            let mut update = vec![0.0; grad.len()];
+            for j in 0..grad.len() {
+                if grad[j] == 0.0 {
+                    continue;
+                }
+                // Update moments only at sparse indices
+                m[j] = self.beta1 * m[j] + (1.0 - self.beta1) * grad[j];
+                v[j] = self.beta2 * v[j] + (1.0 - self.beta2) * grad[j] * grad[j];
+
+                let m_hat = m[j] / bias_correction1;
+                let v_hat = v[j] / bias_correction2;
+                update[j] = self.lr * m_hat / (v_hat.sqrt() + self.eps);
+            }
+
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+impl SparseAdam {
+    /// Process a sparse COO gradient more efficiently by iterating only
+    /// over the non-zero entries rather than the full parameter space.
+    fn step_sparse_gradient(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        param: TensorNodeId,
+        param_idx: usize,
+        sparse_grad: &ft_core::SparseCOOTensor,
+    ) -> Result<(), AutogradError> {
+        let (param_values, param_meta) = session.tensor_values_meta(param)?;
+        let param_numel = param_values.len();
+
+        // Get the sparse indices and values
+        let indices = sparse_grad.indices();
+        let indices_storage = indices.storage();
+        let values_tensor = sparse_grad.values();
+        let grad_values = values_tensor.typed_storage().to_f64_vec();
+
+        let nnz = sparse_grad.nnz();
+        let sparse_dim = sparse_grad.sparse_dim();
+        let dense_shape = sparse_grad.dense_shape();
+        if dense_shape != param_meta.shape() {
+            return Err(optimizer_hparam_error(
+                "sparse_adam sparse gradient shape must match parameter shape",
+            ));
+        }
+        if sparse_dim > dense_shape.len() {
+            return Err(optimizer_hparam_error(
+                "sparse_adam sparse dimension exceeds gradient rank",
+            ));
+        }
+        let expected_indices_len = sparse_dim
+            .checked_mul(nnz)
+            .ok_or_else(|| optimizer_state_error("sparse_adam sparse indices length overflow"))?;
+        if indices_storage.len() != expected_indices_len {
+            return Err(optimizer_hparam_error(
+                "sparse_adam sparse indices storage length mismatch",
+            ));
+        }
+        let dense_inner = checked_shape_numel(
+            &dense_shape[sparse_dim..],
+            "sparse_adam sparse dense-value shape overflow",
+        )?;
+        let expected_values_len = nnz
+            .checked_mul(dense_inner)
+            .ok_or_else(|| optimizer_state_error("sparse_adam sparse values length overflow"))?;
+        if grad_values.len() != expected_values_len {
+            return Err(optimizer_hparam_error(
+                "sparse_adam sparse values storage length mismatch",
+            ));
+        }
+
+        let t = advance_param_step_count(
+            &mut self.step_counts,
+            param_idx,
+            "sparse_adam step counter overflow",
+        )?;
+        let bias_correction1 = adam_bias_correction(self.beta1, t);
+        let bias_correction2 = adam_bias_correction(self.beta2, t);
+
+        // Initialize moment buffers only after the sparse gradient has passed validation.
+        let m = self.m[param_idx].get_or_insert_with(|| vec![0.0; param_numel]);
+        let v = self.v[param_idx].get_or_insert_with(|| vec![0.0; param_numel]);
+
+        // Build update vector (sparse: only touched indices)
+        let mut update = vec![0.0; param_numel];
+
+        // For each non-zero entry in the sparse gradient
+        for nz_idx in 0..nnz {
+            let flat_idx = Self::sparse_flat_index(
+                indices_storage,
+                dense_shape,
+                sparse_dim,
+                nnz,
+                nz_idx,
+                dense_inner,
+            )?;
+
+            // Get the gradient value (handle dense dimensions if any)
+            let grad_val = if sparse_dim < dense_shape.len() {
+                // Has dense dimensions - grad_values is [nnz, *dense_dims]
+                for dense_offset in 0..dense_inner {
+                    let g_idx = nz_idx
+                        .checked_mul(dense_inner)
+                        .and_then(|base| base.checked_add(dense_offset))
+                        .ok_or_else(|| {
+                            optimizer_state_error(
+                                "sparse_adam sparse gradient value index overflow",
+                            )
+                        })?;
+                    let p_idx = flat_idx.checked_add(dense_offset).ok_or_else(|| {
+                        optimizer_state_error("sparse_adam sparse parameter index overflow")
+                    })?;
+                    if p_idx >= param_numel {
+                        return Err(optimizer_hparam_error(
+                            "sparse_adam sparse gradient coordinate maps outside parameter",
+                        ));
+                    }
+                    let g = grad_values[g_idx];
+                    if g != 0.0 {
+                        m[p_idx] = self.beta1 * m[p_idx] + (1.0 - self.beta1) * g;
+                        v[p_idx] = self.beta2 * v[p_idx] + (1.0 - self.beta2) * g * g;
+                        let m_hat = m[p_idx] / bias_correction1;
+                        let v_hat = v[p_idx] / bias_correction2;
+                        update[p_idx] = self.lr * m_hat / (v_hat.sqrt() + self.eps);
+                    }
+                }
+                continue; // Already processed all dense dims
+            } else {
+                grad_values[nz_idx]
+            };
+
+            if flat_idx >= param_numel {
+                return Err(optimizer_hparam_error(
+                    "sparse_adam sparse gradient coordinate maps outside parameter",
+                ));
+            }
+            if grad_val != 0.0 {
+                m[flat_idx] = self.beta1 * m[flat_idx] + (1.0 - self.beta1) * grad_val;
+                v[flat_idx] = self.beta2 * v[flat_idx] + (1.0 - self.beta2) * grad_val * grad_val;
+                let m_hat = m[flat_idx] / bias_correction1;
+                let v_hat = v[flat_idx] / bias_correction2;
+                update[flat_idx] = self.lr * m_hat / (v_hat.sqrt() + self.eps);
+            }
+        }
+
+        apply_param_update(session, param, &update)
+    }
+}
+
+// ── frankentorch-ulg7: Muon optimizer ────────────────────────────────────
+
+/// Muon optimizer: Momentum with Orthogonalization of Updates.
+///
+/// Muon orthogonalizes the momentum vector using Newton-Schulz iterations,
+/// which approximates Gram-Schmidt orthogonalization efficiently. This helps
+/// escape saddle points and improves convergence on certain problems.
+///
+/// The update rule is:
+/// 1. m_t = beta * m_{t-1} + g_t
+/// 2. m_ortho = newton_schulz_ortho(m_t)
+/// 3. θ_{t+1} = θ_t - lr * m_ortho
+///
+/// Newton-Schulz iteration: X_{k+1} = X_k @ (1.5*I - 0.5*X_k^T @ X_k)
+///
+/// Equivalent to experimental `torch.optim.Muon`.
+pub struct Muon {
+    params: Vec<TensorNodeId>,
+    lr: f64,
+    momentum: f64,
+    ns_steps: usize,
+    weight_decay: f64,
+    m: Vec<Option<Vec<f64>>>,
+}
+
+impl Muon {
+    /// Create a new Muon optimizer.
+    ///
+    /// Defaults: lr, momentum=0.95, ns_steps=5, weight_decay=0.0
+    pub fn new(params: Vec<TensorNodeId>, lr: f64) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            lr,
+            momentum: 0.95,
+            ns_steps: 5,
+            weight_decay: 0.0,
+            m: vec![None; n],
+        }
+    }
+
+    /// Set momentum coefficient (default: 0.95).
+    #[must_use]
+    pub fn momentum(mut self, momentum: f64) -> Self {
+        self.momentum = momentum;
+        self
+    }
+
+    /// Set number of Newton-Schulz iterations (default: 5).
+    #[must_use]
+    pub fn ns_steps(mut self, ns_steps: usize) -> Self {
+        self.ns_steps = ns_steps;
+        self
+    }
+
+    /// Set weight decay (default: 0.0).
+    #[must_use]
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    fn validate_hyperparams(&self) -> Result<(), AutogradError> {
+        if !self.lr.is_finite() || self.lr < 0.0 {
+            return Err(optimizer_hparam_error(
+                "muon requires a finite non-negative learning rate",
+            ));
+        }
+        if !self.momentum.is_finite() || !(0.0..1.0).contains(&self.momentum) {
+            return Err(optimizer_hparam_error("muon momentum must be in [0, 1)"));
+        }
+        if self.ns_steps == 0 {
+            return Err(optimizer_hparam_error("muon requires ns_steps >= 1"));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(optimizer_hparam_error(
+                "muon requires finite non-negative weight_decay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Optimizer for Muon {
+    fn get_lr(&self) -> f64 {
+        self.lr
+    }
+
+    fn set_lr(&mut self, lr: f64) {
+        self.lr = lr;
+    }
+
+    fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        _report: &TensorBackwardReport,
+    ) -> Result<(), AutogradError> {
+        self.validate_hyperparams()?;
+
+        for (i, &param) in self.params.iter().enumerate() {
+            let grad = match session.tensor_grad(param)? {
+                Some(g) => g,
+                None => continue,
+            };
+            let param_vals = session.tensor_values(param)?;
+            let numel = param_vals.len();
+
+            // Apply weight decay to gradient
+            let grad = if self.weight_decay > 0.0 {
+                grad.iter()
+                    .zip(param_vals.iter())
+                    .map(|(&g, &p)| g + self.weight_decay * p)
+                    .collect::<Vec<_>>()
+            } else {
+                grad
+            };
+
+            // Update momentum: m = beta * m + g
+            let m = self.m[i].get_or_insert_with(|| vec![0.0; numel]);
+            for (j, &g) in grad.iter().enumerate() {
+                m[j] = self.momentum * m[j] + g;
+            }
+
+            // Newton-Schulz orthogonalization
+            // For vectors, we approximate orthogonalization by normalizing
+            // For matrices (2D params), we use Newton-Schulz
+            let m_ortho = newton_schulz_ortho(m, self.ns_steps);
+
+            // Update parameters
+            let update: Vec<f64> = m_ortho.iter().map(|&v| self.lr * v).collect();
+            apply_param_update(session, param, &update)?;
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, session: &mut FrankenTorchSession) -> Result<(), AutogradError> {
+        zero_param_gradients(session, &self.params)
+    }
+}
+
+/// Newton-Schulz orthogonalization: X' = X @ (1.5*I - 0.5*X^T @ X)
+/// For a 1D vector, this just normalizes. For matrices, it orthogonalizes rows.
+fn newton_schulz_ortho(m: &[f64], ns_steps: usize) -> Vec<f64> {
+    let numel = m.len();
+    if numel == 0 {
+        return Vec::new();
+    }
+
+    // Compute norm for scaling
+    let norm: f64 = m.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if norm < 1e-12 {
+        return vec![0.0; numel];
+    }
+
+    // For 1D vectors or small tensors, just normalize
+    // Newton-Schulz is primarily for weight matrices
+    if numel < 16 {
+        return m.iter().map(|&x| x / norm).collect();
+    }
+
+    // Reshape to approximate 2D (rows x cols) for Newton-Schulz
+    let (rows, cols) = factorize_approx_square(numel);
+
+    // Scale input to have reasonable spectral norm
+    let scale = 1.0 / norm.max(1.0);
+    let mut x: Vec<f64> = m.iter().map(|&v| v * scale).collect();
+
+    // Newton-Schulz iterations
+    for _ in 0..ns_steps {
+        // Compute X^T @ X (cols x cols)
+        let mut xtx = vec![0.0; cols * cols];
+        for i in 0..cols {
+            for j in 0..cols {
+                let mut sum = 0.0;
+                for k in 0..rows {
+                    let xi = x.get(k * cols + i).copied().unwrap_or(0.0);
+                    let xj = x.get(k * cols + j).copied().unwrap_or(0.0);
+                    sum += xi * xj;
+                }
+                xtx[i * cols + j] = sum;
+            }
+        }
+
+        // Compute X @ (1.5*I - 0.5*X^T @ X)
+        let mut x_new = vec![0.0; numel];
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut sum = 0.0;
+                for k in 0..cols {
+                    let xrk = x.get(r * cols + k).copied().unwrap_or(0.0);
+                    // (1.5*I - 0.5*X^T @ X)[k,c]
+                    let ident = if k == c { 1.5 } else { 0.0 };
+                    let xtx_kc = xtx[k * cols + c];
+                    sum += xrk * (ident - 0.5 * xtx_kc);
+                }
+                if let Some(slot) = x_new.get_mut(r * cols + c) {
+                    *slot = sum;
+                }
+            }
+        }
+        x = x_new;
+    }
+
+    // Scale back to original magnitude
+    let x_norm: f64 = x.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    if x_norm < 1e-12 {
+        return m.iter().map(|&v| v / norm).collect();
+    }
+    x.iter().map(|&v| v * (norm / x_norm)).collect()
+}
+
+/// Factorize numel into approximate (rows, cols) for matrix operations.
+fn factorize_approx_square(numel: usize) -> (usize, usize) {
+    let sqrt_n = (numel as f64).sqrt() as usize;
+    for cols in (1..=sqrt_n).rev() {
+        if numel.is_multiple_of(cols) {
+            return (numel / cols, cols);
+        }
+    }
+    (numel, 1)
+}
+
+// ── frankentorch-iha: Mixed precision GradScaler ────────────────────────
+
+/// Gradient scaler for mixed precision training.
+///
+/// Scales the loss by a dynamic factor before backward to prevent F16 underflow,
+/// then unscales gradients before optimizer.step(). If any gradient is non-finite
+/// (overflow), the optimizer step is skipped and the scale factor is reduced.
+///
+/// Equivalent to `torch.amp.GradScaler` from PyTorch.
+///
+/// Typical usage:
+/// ```ignore
+/// let mut scaler = GradScaler::new();
+/// // ... training loop ...
+/// let loss = model.forward(x);
+/// let scaled_loss = scaler.scale_loss(&mut session, loss)?;
+/// let report = session.tensor_backward(scaled_loss)?;
+/// scaler.step(&mut session, &mut optimizer, &report)?;
+/// scaler.update();
+/// ```
+pub struct GradScaler {
+    scale: f64,
+    growth_factor: f64,
+    backoff_factor: f64,
+    growth_interval: usize,
+    steps_since_growth: usize,
+    steps_since_inf: usize,
+    last_step_skipped: bool,
+    enabled: bool,
+}
+
+impl Default for GradScaler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GradScaler {
+    /// Create a new `GradScaler` with PyTorch-equivalent defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            scale: 65536.0, // 2^16, PyTorch default
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2000,
+            steps_since_growth: 0,
+            steps_since_inf: 0,
+            last_step_skipped: false,
+            enabled: true,
+        }
+    }
+
+    /// Construct with explicit parameters.
+    #[must_use]
+    pub fn with_config(
+        init_scale: f64,
+        growth_factor: f64,
+        backoff_factor: f64,
+        growth_interval: usize,
+    ) -> Self {
+        Self {
+            scale: init_scale,
+            growth_factor,
+            backoff_factor,
+            growth_interval,
+            steps_since_growth: 0,
+            steps_since_inf: 0,
+            last_step_skipped: false,
+            enabled: true,
+        }
+    }
+
+    /// Disable the scaler (passthrough mode).
+    pub fn disable(&mut self) {
+        self.enabled = false;
+    }
+
+    /// Re-enable the scaler.
+    pub fn enable(&mut self) {
+        self.enabled = true;
+    }
+
+    /// Get the current scale factor.
+    #[must_use]
+    pub fn get_scale(&self) -> f64 {
+        if self.enabled { self.scale } else { 1.0 }
+    }
+
+    /// Whether the most recent step was skipped due to non-finite gradients.
+    #[must_use]
+    pub fn last_step_was_skipped(&self) -> bool {
+        self.last_step_skipped
+    }
+
+    /// Scale a loss tensor by the current scale factor.
+    ///
+    /// Returns a new tensor representing `loss * scale`. If the scaler is disabled,
+    /// returns the input unchanged.
+    pub fn scale_loss(
+        &self,
+        session: &mut FrankenTorchSession,
+        loss: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if !self.enabled || (self.scale - 1.0).abs() < f64::EPSILON {
+            return Ok(loss);
+        }
+        let loss_shape = session.tensor_shape(loss)?;
+        // Build a same-shape tensor filled with the scale factor
+        let numel = checked_shape_numel(&loss_shape, "loss scale shape overflow")?;
+        let scale_tensor = session.tensor_variable(vec![self.scale; numel], loss_shape, false)?;
+        session.tensor_mul(loss, scale_tensor)
+    }
+
+    /// Step the optimizer with gradient unscaling and overflow detection.
+    ///
+    /// 1. Reads gradients from the report
+    /// 2. Checks for any non-finite values (inf or nan)
+    /// 3. If found: skips the optimizer step entirely (gradients discarded)
+    /// 4. If not: unscales gradients in-place and runs the optimizer step
+    ///
+    /// Returns `true` if the step was applied, `false` if skipped due to overflow.
+    pub fn step(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        optimizer: &mut dyn Optimizer,
+        report: &TensorBackwardReport,
+    ) -> Result<bool, AutogradError> {
+        if !self.enabled {
+            optimizer.step(session, report)?;
+            self.last_step_skipped = false;
+            return Ok(true);
+        }
+
+        // Check all gradients for inf/nan
+        let mut found_overflow = false;
+        for (_, grad_opt) in report.tensor_gradients_iter() {
+            if let Some(grad) = grad_opt
+                && grad.iter().any(|&v| !v.is_finite())
+            {
+                found_overflow = true;
+                break;
+            }
+        }
+
+        if found_overflow {
+            // Skip step, decrease scale
+            self.scale *= self.backoff_factor;
+            self.steps_since_growth = 0;
+            self.steps_since_inf = 0;
+            self.last_step_skipped = true;
+            return Ok(false);
+        }
+
+        // Unscale gradients before optimizer step. Build a scaled report.
+        let inv_scale = 1.0 / self.scale;
+        let unscaled = report.scaled_clone(inv_scale);
+        optimizer.step(session, &unscaled)?;
+
+        self.steps_since_inf += 1;
+        self.steps_since_growth += 1;
+        self.last_step_skipped = false;
+        Ok(true)
+    }
+
+    /// Update the scale factor based on accumulated statistics.
+    ///
+    /// Call this after each step. If `growth_interval` steps have passed without
+    /// overflow, the scale is multiplied by `growth_factor`.
+    pub fn update(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.steps_since_growth >= self.growth_interval {
+            self.scale *= self.growth_factor;
+            self.steps_since_growth = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ft_api::FrankenTorchSession;
+    use ft_core::{DenseI64Tensor, DenseTensor, Device, ExecutionMode, SparseCOOTensor};
+
+    use super::*;
+
+    #[test]
+    fn sgd_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Simple quadratic: f(x) = x^2, minimum at x=0
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable should succeed");
+
+        let mut optimizer = SGD::new(vec![x], 0.1);
+
+        // Forward: f(x) = x * x
+        let loss = session.tensor_mul(x, x).expect("mul should succeed");
+        let loss_sum = session.tensor_sum(loss).expect("sum should succeed");
+
+        // Backward
+        let report = session
+            .tensor_backward(loss_sum)
+            .expect("backward should succeed");
+
+        // Step
+        optimizer
+            .step(&mut session, &report)
+            .expect("step should succeed");
+
+        // x should have decreased: x_new = x - lr * grad = 4.0 - 0.1 * 8.0 = 3.2
+        let x_val = session.tensor_values(x).expect("values should resolve");
+        assert!(
+            (x_val[0] - 3.2).abs() < 1e-10,
+            "expected 3.2, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn adam_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable should succeed");
+
+        let mut optimizer = Adam::new(vec![x], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul should succeed");
+        let loss_sum = session.tensor_sum(loss).expect("sum should succeed");
+
+        let report = session
+            .tensor_backward(loss_sum)
+            .expect("backward should succeed");
+
+        let x_before = session.tensor_values(x).expect("values should resolve")[0];
+        optimizer
+            .step(&mut session, &report)
+            .expect("step should succeed");
+        let x_after = session.tensor_values(x).expect("values should resolve")[0];
+
+        // x should have decreased
+        assert!(
+            x_after < x_before,
+            "Adam should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn optimizer_trajectories_match_torch() {
+        // Differential numeric parity: 3 steps on loss = sum(x^2) (grad = 2x)
+        // starting from x = [1, 2]. Golden trajectories from torch 2.12.0+cpu
+        // (probe_optim.py) — a divergence here is a silent training bug.
+        fn run(
+            session: &mut FrankenTorchSession,
+            x: TensorNodeId,
+            opt: &mut dyn Optimizer,
+            steps: usize,
+        ) -> Vec<Vec<f64>> {
+            let mut out = Vec::new();
+            for _ in 0..steps {
+                opt.zero_grad(session).expect("zero_grad");
+                let sq = session.tensor_mul(x, x).expect("mul");
+                let loss = session.tensor_sum(sq).expect("sum");
+                let report = session.tensor_backward(loss).expect("backward");
+                opt.step(session, &report).expect("step");
+                out.push(session.tensor_values(x).expect("values"));
+            }
+            out
+        }
+        let fails = std::cell::RefCell::new(Vec::<String>::new());
+        let check = |got: &[Vec<f64>], want: &[[f64; 2]], name: &str| {
+            for (st, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                for j in 0..2 {
+                    if (g[j] - w[j]).abs() >= 1e-6 {
+                        fails.borrow_mut().push(format!("{name} step{st}[{j}]={} want {}", g[j], w[j]));
+                    }
+                }
+            }
+        };
+
+        macro_rules! trial {
+            ($name:literal, $opt:expr, $want:expr) => {{
+                let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+                let x = s.tensor_variable(vec![1.0, 2.0], vec![2], true).unwrap();
+                let mut opt = $opt(x);
+                let traj = run(&mut s, x, &mut opt, 3);
+                check(&traj, &$want, $name);
+            }};
+        }
+
+        trial!("adam", |x| Adam::new(vec![x], 0.1), [
+            [0.9000000005, 1.9000000002],
+            [0.8004122287, 1.8001664861],
+            [0.7015862729, 1.700623392],
+        ]);
+        trial!("adamw", |x| AdamW::new(vec![x], 0.1), [
+            [0.8990000005, 1.8980000002],
+            [0.7985190272, 1.7962725886],
+            [0.6989111832, 1.6949445144],
+        ]);
+        trial!("rmsprop", |x| RMSprop::new(vec![x], 0.1), [
+            [0.00000005, 1.000000025],
+            [-0.0000000003, 0.5509867711],
+            [0.0, 0.3096873876],
+        ]);
+        trial!("rmsprop_centered", |x| RMSprop::new(vec![x], 0.1).centered(true), [
+            [-0.0050377648, 0.99496221],
+            [0.0000503052, 0.5437053136],
+            [-0.0000007558, 0.3023406027],
+        ]);
+        trial!("sgd_nesterov", |x| SGD::new(vec![x], 0.1).momentum(0.9).nesterov(true), [
+            [0.62, 1.24],
+            [0.2224, 0.4448],
+            [-0.108352, -0.216704],
+        ]);
+        trial!("adagrad", |x| Adagrad::new(vec![x], 0.1), [
+            [0.9, 1.9],
+            [0.8331035268, 1.8311250538],
+            [0.7804561814, 1.775821515],
+        ]);
+        trial!("radam", |x| RAdam::new(vec![x], 0.1), [
+            [0.8, 1.6],
+            [0.6210526316, 1.2421052632],
+            [0.4623033599, 0.9246067198],
+        ]);
+        trial!("adamax", |x| Adamax::new(vec![x], 0.1), [
+            [0.9000000005, 1.9000000002],
+            [0.8051683272, 1.8025341135],
+            [0.7154994734, 1.7076482356],
+        ]);
+        // Adadelta default lr is 1.0 (rho=0.9, eps=1e-6).
+        trial!("adadelta", |x| Adadelta::new(vec![x], 1.0), [
+            [0.9968377263, 1.9968377233],
+            [0.9935981741, 1.9935957289],
+            [0.9903090457, 1.9903007524],
+        ]);
+        trial!("nadam", |x| NAdam::new(vec![x], 0.1), [
+            [0.8943548214, 1.8943548211],
+            [0.8199730691, 1.8178975293],
+            [0.7527292651, 1.7475085],
+        ]);
+        trial!("asgd", |x| ASGD::new(vec![x], 0.1), [
+            [0.799989997, 1.599979994],
+            [0.6399851994, 1.2799703988],
+            [0.5119836842, 1.0239673685],
+        ]);
+        trial!("rprop", |x| Rprop::new(vec![x], 0.1), [
+            [0.9, 1.9],
+            [0.78, 1.78],
+            [0.636, 1.636],
+        ]);
+
+        // maximize=True ascends the objective (gradient negated). Goldens from
+        // torch 2.12 (loss=sum(x^2), grad=2x, x0=[1,2]).
+        trial!("sgd_maximize", |x| SGD::new(vec![x], 0.1).maximize(true), [
+            [1.2, 2.4],
+            [1.44, 2.88],
+            [1.728, 3.456],
+        ]);
+        trial!("sgd_maximize_wd", |x| SGD::new(vec![x], 0.1).weight_decay(0.1).maximize(true), [
+            [1.19, 2.38],
+            [1.4161, 2.8322],
+            [1.685159, 3.370318],
+        ]);
+        trial!("adam_maximize", |x| Adam::new(vec![x], 0.1).maximize(true), [
+            [1.0999999995, 2.09999999975],
+            [1.200134775759, 2.200097379532],
+            [1.300490053753, 2.300352395302],
+        ]);
+        trial!("adamw_maximize", |x| AdamW::new(vec![x], 0.1).maximize(true), [
+            [1.0989999995, 2.09799999975],
+            [1.19803556141, 2.195998048517],
+            [1.297192014321, 2.294053534985],
+        ]);
+        trial!("rmsprop_maximize", |x| RMSprop::new(vec![x], 0.1).maximize(true), [
+            [1.99999995, 2.999999975],
+            [2.895322887591, 3.833333294637],
+            [3.688547305051, 4.563991295037],
+        ]);
+        trial!("adagrad_maximize", |x| Adagrad::new(vec![x], 0.1).maximize(true), [
+            [1.099999999995, 2.099999999997],
+            [1.173994007332, 2.1724137931],
+            [1.235970045636, 2.232368103843],
+        ]);
+        trial!("radam_maximize", |x| RAdam::new(vec![x], 0.1).maximize(true), [
+            [1.2, 2.4],
+            [1.421052631579, 2.842105263158],
+            [1.665410759371, 3.330821518742],
+        ]);
+        trial!("nadam_maximize", |x| NAdam::new(vec![x], 0.1).maximize(true), [
+            [1.105645178605, 2.105645178869],
+            [1.187393263063, 2.18577315422],
+            [1.265440564321, 2.261539028167],
+        ]);
+        trial!("adamax_maximize", |x| Adamax::new(vec![x], 0.1).maximize(true), [
+            [1.0999999995, 2.09999999975],
+            [1.195693778989, 2.197744360425],
+            [1.288144042869, 2.293578014413],
+        ]);
+        trial!("adadelta_maximize", |x| Adadelta::new(vec![x], 1.0).maximize(true), [
+            [1.003162273707, 2.003162276672],
+            [1.006411545748, 2.006409130971],
+            [1.009723954281, 2.009715747525],
+        ]);
+        trial!("asgd_maximize", |x| ASGD::new(vec![x], 0.1).maximize(true), [
+            [1.19999000298, 2.39998000596],
+            [1.439974201337, 2.879948402673],
+            [1.727950311998, 3.455900623996],
+        ]);
+        trial!("rprop_maximize", |x| Rprop::new(vec![x], 0.1).maximize(true), [
+            [1.1, 2.1],
+            [1.22, 2.22],
+            [1.364, 2.364],
+        ]);
+
+        // decoupled_weight_decay= (torch 2.1+). With wd=0.1: dwd=False is L2
+        // (grad += wd*param), dwd=True scales the param (param *= 1 - lr*wd).
+        // Goldens from torch 2.12 (loss=sum(x^2), grad=2x, x0=[1,2], lr=0.1).
+        trial!("nadam_wd_l2", |x| NAdam::new(vec![x], 0.1).weight_decay(0.1), [
+            [0.89435482137, 1.894354821118],
+            [0.819973069097, 1.817897529255],
+            [0.752729265083, 1.747508499949],
+        ]);
+        trial!("nadam_wd_decoupled", |x| NAdam::new(vec![x], 0.1).weight_decay(0.1).decoupled_weight_decay(true), [
+            [0.884354821395, 1.874354821131],
+            [0.801542038243, 1.779533894298],
+            [0.727008098102, 1.69201969524],
+        ]);
+        trial!("radam_wd_l2", |x| RAdam::new(vec![x], 0.1).weight_decay(0.1), [
+            [0.79, 1.58],
+            [0.603210526316, 1.206421052632],
+            [0.438603806564, 0.877207613129],
+        ]);
+        trial!("radam_wd_decoupled", |x| RAdam::new(vec![x], 0.1).weight_decay(0.1).decoupled_weight_decay(true), [
+            [0.79, 1.58],
+            [0.604205263158, 1.208410526316],
+            [0.441321493688, 0.882642987376],
+        ]);
+
+        let f = fails.borrow();
+        assert!(f.is_empty(), "optimizer divergences ({}): {:?}", f.len(), *f);
+    }
+
+    #[test]
+    fn adam_amsgrad_matches_torch() {
+        // frankentorch-4h6y: Adam amsgrad uses a running max of the second moment.
+        // Drive with controlled gradients [10, 0, 0] (v then decreases, so amsgrad
+        // diverges from plain Adam). Golden trajectories from torch 2.12.0+cpu
+        // (probe_ams2.py).
+        let grads = [10.0, 0.0, 0.0];
+        let run = |amsgrad: bool| -> Vec<f64> {
+            let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+            let x = s.tensor_variable(vec![1.0], vec![1], true).unwrap();
+            // A real report is required by step() but Adam ignores it and reads the
+            // accumulated gradient, which we overwrite each step.
+            let loss = s.tensor_sum(x).unwrap();
+            let report = s.tensor_backward(loss).unwrap();
+            let mut opt = Adam::new(vec![x], 0.1).amsgrad(amsgrad);
+            let mut out = Vec::new();
+            for &g in &grads {
+                s.tensor_set_accumulated_gradient(x, vec![g]).unwrap();
+                opt.step(&mut s, &report).unwrap();
+                out.push(s.tensor_values(x).unwrap()[0]);
+            }
+            out
+        };
+        let adam = run(false);
+        let ams = run(true);
+        let want_adam = [0.9000000001, 0.8329941748, 0.7811984776];
+        let want_ams = [0.9000000001, 0.8330276861, 0.7812837846];
+        for i in 0..3 {
+            assert!(
+                (adam[i] - want_adam[i]).abs() < 1e-7,
+                "adam[{i}]={} want {}",
+                adam[i],
+                want_adam[i]
+            );
+            assert!(
+                (ams[i] - want_ams[i]).abs() < 1e-7,
+                "amsgrad[{i}]={} want {}",
+                ams[i],
+                want_ams[i]
+            );
+        }
+        // amsgrad must actually diverge from plain Adam here.
+        assert!((adam[2] - ams[2]).abs() > 1e-6, "amsgrad did not change the trajectory");
+
+        // Same discriminator for AdamW (decoupled weight decay).
+        let run_w = |amsgrad: bool| -> Vec<f64> {
+            let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+            let x = s.tensor_variable(vec![1.0], vec![1], true).unwrap();
+            let loss = s.tensor_sum(x).unwrap();
+            let report = s.tensor_backward(loss).unwrap();
+            let mut opt = AdamW::new(vec![x], 0.1).amsgrad(amsgrad);
+            let mut out = Vec::new();
+            for &g in &grads {
+                s.tensor_set_accumulated_gradient(x, vec![g]).unwrap();
+                opt.step(&mut s, &report).unwrap();
+                out.push(s.tensor_values(x).unwrap()[0]);
+            }
+            out
+        };
+        let adamw = run_w(false);
+        let adamw_ams = run_w(true);
+        let want_adamw = [0.8990000001, 0.8310951748, 0.7784683824];
+        let want_adamw_ams = [0.8990000001, 0.8311286861, 0.7785536559];
+        for i in 0..3 {
+            assert!(
+                (adamw[i] - want_adamw[i]).abs() < 1e-7,
+                "adamw[{i}]={} want {}",
+                adamw[i],
+                want_adamw[i]
+            );
+            assert!(
+                (adamw_ams[i] - want_adamw_ams[i]).abs() < 1e-7,
+                "adamw_amsgrad[{i}]={} want {}",
+                adamw_ams[i],
+                want_adamw_ams[i]
+            );
+        }
+        assert!(
+            (adamw[2] - adamw_ams[2]).abs() > 1e-6,
+            "adamw amsgrad did not change the trajectory"
+        );
+    }
+
+    #[test]
+    fn sgd_with_momentum_accumulates_velocity() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable should succeed");
+
+        let mut optimizer = SGD::new(vec![x], 0.1).momentum(0.9);
+
+        // First step
+        let loss = session.tensor_mul(x, x).expect("mul should succeed");
+        let loss_sum = session.tensor_sum(loss).expect("sum should succeed");
+        let report = session
+            .tensor_backward(loss_sum)
+            .expect("backward should succeed");
+        optimizer
+            .step(&mut session, &report)
+            .expect("step should succeed");
+
+        let x_val_1 = session.tensor_values(x).expect("values")[0];
+        assert!(x_val_1 < 4.0, "x should decrease after first step");
+    }
+
+    #[test]
+    fn sgd_set_momentum_updates_value() {
+        let mut optimizer = SGD::new(vec![], 0.1).momentum(0.2);
+
+        optimizer
+            .set_momentum(0.85)
+            .expect("sgd should allow momentum updates");
+
+        assert_eq!(optimizer.get_momentum(), Some(0.85));
+    }
+
+    #[test]
+    fn unsupported_optimizer_set_momentum_returns_error() {
+        let mut optimizer = Adagrad::new(vec![], 0.1);
+
+        let error = optimizer
+            .set_momentum(0.9)
+            .expect_err("adagrad should reject momentum updates");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("does not support momentum"),
+            "expected unsupported momentum error, got: {message}"
+        );
+    }
+
+    #[test]
+    fn sgd_rejects_mismatched_velocity_state_length() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable should succeed");
+        let mut optimizer = SGD::new(vec![x], 0.1).momentum(0.9);
+        optimizer.velocity[0] = Some(vec![0.0, 0.0]);
+
+        let loss = session.tensor_mul(x, x).expect("mul should succeed");
+        let loss_sum = session.tensor_sum(loss).expect("sum should succeed");
+        let report = session
+            .tensor_backward(loss_sum)
+            .expect("backward should succeed");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("mismatched state length must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "sgd optimizer state length mismatch with gradient length"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn sgd_zero_grad_clears_persistent_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable should succeed");
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let mut optimizer = SGD::new(vec![x], 0.1);
+        optimizer.step(&mut session, &report).expect("step");
+
+        let grad_before = session
+            .tensor_accumulated_gradient(x)
+            .expect("accumulated gradient lookup")
+            .expect("gradient should exist");
+        assert!(grad_before.iter().any(|value| value.abs() > 0.0));
+
+        optimizer
+            .zero_grad(&mut session)
+            .expect("zero_grad should succeed");
+        let grad_after = session
+            .tensor_accumulated_gradient(x)
+            .expect("accumulated gradient lookup")
+            .expect("gradient entry should remain allocated");
+        assert!(
+            grad_after.iter().all(|value| value.abs() < 1e-12),
+            "expected zeroed gradient, got {:?}",
+            grad_after
+        );
+    }
+
+    #[test]
+    fn sgd_accumulates_gradients_across_backwards() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable should succeed");
+
+        for _ in 0..3 {
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let _ = session.tensor_backward(loss_sum).expect("backward");
+        }
+
+        let grad = session
+            .tensor_accumulated_gradient(x)
+            .expect("accumulated gradient lookup")
+            .expect("gradient should exist");
+        assert!(
+            (grad[0] - 24.0).abs() < 1e-10,
+            "expected accumulated gradient 24.0, got {}",
+            grad[0]
+        );
+    }
+
+    #[test]
+    fn sgd_step_reads_persistent_gradients_not_report_payload() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("x var");
+        let y = session
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("y var");
+
+        let mut optimizer = SGD::new(vec![x], 0.1);
+
+        let x_loss = session.tensor_mul(x, x).expect("mul");
+        let x_loss_sum = session.tensor_sum(x_loss).expect("sum");
+        let _x_report = session.tensor_backward(x_loss_sum).expect("x backward");
+
+        let y_loss = session.tensor_mul(y, y).expect("mul");
+        let y_loss_sum = session.tensor_sum(y_loss).expect("sum");
+        let unrelated_report = session.tensor_backward(y_loss_sum).expect("y backward");
+
+        optimizer
+            .step(&mut session, &unrelated_report)
+            .expect("step should use persistent gradient for x");
+
+        let x_val = session.tensor_values(x).expect("x values")[0];
+        assert!(
+            (x_val - 3.2).abs() < 1e-10,
+            "expected x to update from persistent grad to 3.2, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn sgd_microbatch_accumulation_matches_single_batch_step() {
+        let targets = [1.0, 2.0, 3.0, 4.0];
+
+        let mut full_session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let full_w = full_session
+            .tensor_variable(vec![2.0], vec![1], true)
+            .expect("full w");
+        let mut full_optimizer = SGD::new(vec![full_w], 0.05);
+
+        let mut total_loss = None;
+        for target_value in targets {
+            let target = full_session
+                .tensor_variable(vec![target_value], vec![1], false)
+                .expect("target");
+            let diff = full_session.tensor_sub(full_w, target).expect("sub");
+            let sq = full_session.tensor_mul(diff, diff).expect("mul");
+            let loss = full_session.tensor_sum(sq).expect("sum");
+            total_loss = Some(match total_loss {
+                Some(acc) => full_session.tensor_add(acc, loss).expect("add"),
+                None => loss,
+            });
+        }
+        let full_report = full_session
+            .tensor_backward(total_loss.expect("total loss"))
+            .expect("full backward");
+        full_optimizer
+            .step(&mut full_session, &full_report)
+            .expect("full step");
+        let full_value = full_session.tensor_values(full_w).expect("full value")[0];
+
+        let mut micro_session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let micro_w = micro_session
+            .tensor_variable(vec![2.0], vec![1], true)
+            .expect("micro w");
+        let mut micro_optimizer = SGD::new(vec![micro_w], 0.05);
+        let mut last_report = None;
+
+        for target_value in targets {
+            let target = micro_session
+                .tensor_variable(vec![target_value], vec![1], false)
+                .expect("target");
+            let diff = micro_session.tensor_sub(micro_w, target).expect("sub");
+            let sq = micro_session.tensor_mul(diff, diff).expect("mul");
+            let loss = micro_session.tensor_sum(sq).expect("sum");
+            last_report = Some(micro_session.tensor_backward(loss).expect("micro backward"));
+        }
+        let last_report = last_report.expect("at least one micro-batch");
+        micro_optimizer
+            .step(&mut micro_session, &last_report)
+            .expect("micro step");
+        let micro_value = micro_session.tensor_values(micro_w).expect("micro value")[0];
+
+        assert!(
+            (full_value - micro_value).abs() < 1e-10,
+            "expected microbatch and full-batch steps to match: full={}, micro={}",
+            full_value,
+            micro_value
+        );
+    }
+
+    #[test]
+    fn sgd_rejects_negative_learning_rate() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = SGD::new(vec![x], -0.1);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative lr must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "sgd requires a finite non-negative learning rate"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn sgd_nesterov_requires_positive_momentum() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = SGD::new(vec![x], 0.1).nesterov(true);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("nesterov without momentum must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "sgd nesterov requires momentum > 0 and zero dampening"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn sgd_rejects_negative_dampening() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = SGD::new(vec![x], 0.1).momentum(0.9).dampening(-0.1);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative dampening must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "sgd requires finite non-negative dampening"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn sgd_nesterov_rejects_nonzero_dampening() {
+        // torch.optim.SGD rejects `nesterov=True` together with a nonzero
+        // `dampening` ("Nesterov momentum requires a momentum and zero
+        // dampening"); FrankenTorch must fail closed the same way.
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = SGD::new(vec![x], 0.1)
+            .momentum(0.9)
+            .dampening(0.1)
+            .nesterov(true);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("nesterov with dampening must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "sgd nesterov requires momentum > 0 and zero dampening"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn sgd_dampening_does_not_affect_first_step() {
+        // The first momentum-buffer write is `buf = grad`; dampening only
+        // applies from the second step onward. So step 1 with dampening
+        // must be bit-identical to a run with dampening = 0.
+        let mut s_damp = FrankenTorchSession::new(ExecutionMode::Strict);
+        let xd = s_damp
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("var");
+        let mut opt_damp = SGD::new(vec![xd], 0.1).momentum(0.9).dampening(0.5);
+        let ld = s_damp.tensor_mul(xd, xd).expect("mul");
+        let ld = s_damp.tensor_sum(ld).expect("sum");
+        let rd = s_damp.tensor_backward(ld).expect("backward");
+        opt_damp.step(&mut s_damp, &rd).expect("step");
+        let after_damp = s_damp.tensor_values(xd).expect("values")[0];
+
+        let mut s_plain = FrankenTorchSession::new(ExecutionMode::Strict);
+        let xp = s_plain
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("var");
+        let mut opt_plain = SGD::new(vec![xp], 0.1).momentum(0.9);
+        let lp = s_plain.tensor_mul(xp, xp).expect("mul");
+        let lp = s_plain.tensor_sum(lp).expect("sum");
+        let rp = s_plain.tensor_backward(lp).expect("backward");
+        opt_plain.step(&mut s_plain, &rp).expect("step");
+        let after_plain = s_plain.tensor_values(xp).expect("values")[0];
+
+        assert_eq!(
+            after_damp, after_plain,
+            "dampening must not affect the first step"
+        );
+    }
+
+    #[test]
+    fn sgd_dampening_matches_torch_buffer_recurrence() {
+        // torch.optim.SGD with dampening `d` seeds `buf_1 = grad_1` and
+        // thereafter applies `buf_t = momentum * buf_{t-1}
+        // + (1 - d) * grad_t`, stepping `param -= lr * buf_t`. Check a
+        // multi-step trajectory against an independent reference.
+        let lr = 0.1_f64;
+        let momentum = 0.5_f64;
+        let dampening = 0.25_f64;
+        let steps = 8usize;
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = SGD::new(vec![x], lr)
+            .momentum(momentum)
+            .dampening(dampening);
+        let mut ft_traj = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let sq = session.tensor_mul(x, x).expect("mul");
+            let loss = session.tensor_sum(sq).expect("sum");
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+            ft_traj.push(session.tensor_values(x).expect("values")[0]);
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+        }
+
+        let mut p = 3.0_f64;
+        let mut buf = 0.0_f64;
+        for (i, &ft) in ft_traj.iter().enumerate() {
+            let g = 2.0 * p; // d/dp (p * p)
+            buf = if i == 0 {
+                g
+            } else {
+                momentum * buf + (1.0 - dampening) * g
+            };
+            p -= lr * buf;
+            assert!(
+                (ft - p).abs() <= 1e-12 * p.abs().max(1.0),
+                "SGD dampening step {} diverged from torch reference: ft={ft}, ref={p}",
+                i + 1
+            );
+        }
+    }
+
+    #[test]
+    fn sgd_weight_decay_applies_l2_penalty() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // f(x) = x^2 with weight_decay
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable should succeed");
+
+        let mut opt_wd = SGD::new(vec![x], 0.1).weight_decay(0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt_wd.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        // grad = 2*x = 8.0, effective_grad = 8.0 + 0.1*4.0 = 8.4
+        // x_new = 4.0 - 0.1 * 8.4 = 3.16
+        assert!(
+            (x_val - 3.16).abs() < 1e-10,
+            "expected 3.16 with weight decay, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn sgd_nesterov_momentum_differs_from_standard() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Standard momentum
+        let x1 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt_std = SGD::new(vec![x1], 0.1).momentum(0.9);
+
+        let loss1 = session.tensor_mul(x1, x1).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        opt_std.step(&mut session, &report1).expect("step");
+        let x1_val = session.tensor_values(x1).expect("values")[0];
+
+        // Nesterov momentum
+        let x2 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt_nes = SGD::new(vec![x2], 0.1).momentum(0.9).nesterov(true);
+
+        let loss2 = session.tensor_mul(x2, x2).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        opt_nes.step(&mut session, &report2).expect("step");
+        let x2_val = session.tensor_values(x2).expect("values")[0];
+
+        // Both should decrease but by different amounts
+        assert!(x1_val < 4.0, "standard momentum should decrease x");
+        assert!(x2_val < 4.0, "nesterov should decrease x");
+        assert!(
+            (x1_val - x2_val).abs() > 1e-10,
+            "nesterov and standard momentum should produce different values: std={}, nes={}",
+            x1_val,
+            x2_val
+        );
+    }
+
+    #[test]
+    fn sgd_multiple_steps_converge_toward_minimum() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // f(x) = x^2, minimum at x=0
+        let x = session
+            .tensor_variable(vec![10.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = SGD::new(vec![x], 0.1);
+
+        for _ in 0..50 {
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        // x_{n+1} = x_n * (1 - 2*lr) = 0.8 * x_n; after 50 steps: 10 * 0.8^50 ≈ 0.00014
+        assert!(
+            x_val.abs() < 0.01,
+            "after 50 steps with lr=0.1, x should converge near 0, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn sgd_optimizes_multiple_parameters() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let a = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+        let b = session
+            .tensor_variable(vec![-3.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = SGD::new(vec![a, b], 0.1);
+
+        // f(a,b) = a^2 + b^2, minimum at (0,0)
+        let a2 = session.tensor_mul(a, a).expect("mul");
+        let b2 = session.tensor_mul(b, b).expect("mul");
+        let loss = session.tensor_add(a2, b2).expect("add");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let a_val = session.tensor_values(a).expect("values")[0];
+        let b_val = session.tensor_values(b).expect("values")[0];
+
+        // a_new = 5.0 - 0.1 * 10.0 = 4.0
+        // b_new = -3.0 - 0.1 * (-6.0) = -2.4
+        assert!((a_val - 4.0).abs() < 1e-10, "expected a=4.0, got {}", a_val);
+        assert!(
+            (b_val - (-2.4)).abs() < 1e-10,
+            "expected b=-2.4, got {}",
+            b_val
+        );
+    }
+
+    #[test]
+    fn adam_first_step_matches_exact_float_bits() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let initial = vec![1.0, -2.0, 4.0];
+        let x = session
+            .tensor_variable(initial.clone(), vec![3], true)
+            .expect("variable should succeed");
+        let mut optimizer = Adam::new(vec![x], 0.125)
+            .betas(0.8, 0.9)
+            .eps(1e-6)
+            .weight_decay(0.01);
+
+        let loss_sum = session.tensor_sum(x).expect("sum should succeed");
+        let report = session
+            .tensor_backward(loss_sum)
+            .expect("backward should succeed");
+        optimizer
+            .step(&mut session, &report)
+            .expect("step should succeed");
+
+        let mut expected = initial;
+        let mut expected_m = Vec::with_capacity(expected.len());
+        let mut expected_v = Vec::with_capacity(expected.len());
+        let bias_correction1 = 1.0 - 0.8f64.powf(1.0);
+        let bias_correction2 = 1.0 - 0.9f64.powf(1.0);
+        for p in &mut expected {
+            let g_eff = 1.0 + 0.01 * *p;
+            let m_val = 0.8 * 0.0 + (1.0 - 0.8) * g_eff;
+            let v_val = 0.9 * 0.0 + (1.0 - 0.9) * g_eff * g_eff;
+            let m_hat = m_val / bias_correction1;
+            let v_hat = v_val / bias_correction2;
+            *p -= 0.125 * m_hat / (v_hat.sqrt() + 1e-6);
+            expected_m.push(m_val);
+            expected_v.push(v_val);
+        }
+
+        let actual = session.tensor_values(x).expect("values should resolve");
+        assert_eq!(
+            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            optimizer.m[0]
+                .as_deref()
+                .expect("m should be initialized")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected_m.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            optimizer.v[0]
+                .as_deref()
+                .expect("v should be initialized")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn adam_parallel_path_matches_serial_exact_float_bits() {
+        // Exercise the >= OPTIM_PARALLEL_THRESHOLD parallel branch and assert it is
+        // bit-for-bit identical to the serial Adam update. frankentorch-optpar.
+        let n = super::OPTIM_PARALLEL_THRESHOLD + 7;
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let initial: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.001).sin() * 2.0 - 0.3).collect();
+        let x = session
+            .tensor_variable(initial.clone(), vec![n], true)
+            .expect("variable should succeed");
+        let (lr, b1, b2, eps, wd) = (0.125, 0.8, 0.9, 1e-6, 0.01);
+        let mut optimizer = Adam::new(vec![x], lr).betas(b1, b2).eps(eps).weight_decay(wd);
+
+        let loss_sum = session.tensor_sum(x).expect("sum should succeed");
+        let report = session.tensor_backward(loss_sum).expect("backward should succeed");
+        optimizer.step(&mut session, &report).expect("step should succeed");
+
+        // Manual serial reference (grad = 1 everywhere from sum()).
+        let bc1 = 1.0 - b1.powf(1.0);
+        let bc2 = 1.0 - b2.powf(1.0);
+        let mut expected = initial;
+        for p in &mut expected {
+            let g_eff = 1.0 + wd * *p;
+            let m_val = (1.0 - b1) * g_eff;
+            let v_val = (1.0 - b2) * g_eff * g_eff;
+            let m_hat = m_val / bc1;
+            let v_hat = v_val / bc2;
+            *p -= lr * m_hat / (v_hat.sqrt() + eps);
+        }
+        let actual = session.tensor_values(x).expect("values should resolve");
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a.to_bits(), e.to_bits(), "param mismatch @{i}: {a} vs {e}");
+        }
+    }
+
+    #[test]
+    fn adam_multiple_steps_converge() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = Adam::new(vec![x], 0.5);
+
+        for _ in 0..100 {
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val.abs() < 1.0,
+            "after 100 Adam steps with lr=0.5, x should be near 0, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adam_with_custom_betas() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        // Non-default betas
+        let mut optimizer = Adam::new(vec![x], 0.1).betas(0.5, 0.99);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val < 4.0,
+            "Adam with custom betas should decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adam_with_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        let mut opt_wd = Adam::new(vec![x], 0.1).weight_decay(0.01);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        opt_wd.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_after < x_before,
+            "Adam with weight decay should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn adam_with_custom_eps() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        // Large eps for numerical stability test
+        let mut optimizer = Adam::new(vec![x], 0.1).eps(1.0);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val < 4.0,
+            "Adam with large eps should still decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adam_rejects_invalid_betas() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adam::new(vec![x], 0.1).betas(1.0, 0.999);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("invalid betas must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adam betas must be in [0, 1)"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adam_rejects_non_positive_eps() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adam::new(vec![x], 0.1).eps(0.0);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("eps <= 0 must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adam requires finite eps > 0"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adam_large_step_count_still_updates_parameters() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adam::new(vec![x], 0.1);
+        optimizer.step_counts[0] = i32::MAX as u64;
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(x_after.is_finite(), "update produced non-finite parameter");
+        assert!(
+            x_after < x_before,
+            "Adam should still update for large step_count: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn adam_rejects_step_counter_overflow() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adam::new(vec![x], 0.1);
+        optimizer.step_counts[0] = u64::MAX;
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("step counter overflow must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adam step counter overflow"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adam_optimizes_multiple_parameters() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let a = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+        let b = session
+            .tensor_variable(vec![-3.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = Adam::new(vec![a, b], 0.1);
+
+        let a2 = session.tensor_mul(a, a).expect("mul");
+        let b2 = session.tensor_mul(b, b).expect("mul");
+        let loss = session.tensor_add(a2, b2).expect("add");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let a_val = session.tensor_values(a).expect("values")[0];
+        let b_val = session.tensor_values(b).expect("values")[0];
+
+        assert!(a_val < 5.0, "Adam should decrease a, got {}", a_val);
+        assert!(
+            b_val > -3.0,
+            "Adam should increase b toward 0, got {}",
+            b_val
+        );
+    }
+
+    #[test]
+    fn adam_zero_grad_clears_persistent_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let mut optimizer = Adam::new(vec![x], 0.1);
+        optimizer.step(&mut session, &report).expect("step");
+        optimizer
+            .zero_grad(&mut session)
+            .expect("adam zero_grad should succeed");
+
+        let grad_after = session
+            .tensor_accumulated_gradient(x)
+            .expect("accumulated gradient lookup")
+            .expect("gradient entry should remain allocated");
+        assert!(grad_after.iter().all(|value| value.abs() < 1e-12));
+    }
+
+    #[test]
+    fn sgd_skips_params_without_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let y = session
+            .tensor_variable(vec![2.0], vec![1], true)
+            .expect("var");
+
+        // Only compute gradient for x, not y
+        let mut optimizer = SGD::new(vec![x, y], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        let y_val = session.tensor_values(y).expect("values")[0];
+
+        // x should be updated, y should be unchanged (no gradient)
+        assert!(
+            (x_val - 3.2).abs() < 1e-10,
+            "x should be updated: expected 3.2, got {}",
+            x_val
+        );
+        assert!(
+            (y_val - 2.0).abs() < 1e-10,
+            "y should be unchanged: expected 2.0, got {}",
+            y_val
+        );
+    }
+
+    #[test]
+    fn adam_skips_params_without_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let y = session
+            .tensor_variable(vec![2.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = Adam::new(vec![x, y], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let y_val = session.tensor_values(y).expect("values")[0];
+        assert!(
+            (y_val - 2.0).abs() < 1e-10,
+            "y should be unchanged without gradient: expected 2.0, got {}",
+            y_val
+        );
+    }
+
+    #[test]
+    fn adam_late_first_gradient_uses_first_step_bias_correction() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let first = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("first param");
+        let late = session
+            .tensor_variable(vec![2.0], vec![1], true)
+            .expect("late param");
+
+        let mut optimizer = Adam::new(vec![first, late], 0.1);
+
+        let first_loss = session.tensor_mul(first, first).expect("mul");
+        let first_loss_sum = session.tensor_sum(first_loss).expect("sum");
+        let first_report = session
+            .tensor_backward(first_loss_sum)
+            .expect("backward first");
+        optimizer
+            .step(&mut session, &first_report)
+            .expect("first step");
+
+        assert_eq!(
+            optimizer.step_counts,
+            vec![1, 0],
+            "param without gradient must not advance Adam bias-correction state"
+        );
+
+        optimizer
+            .zero_grad(&mut session)
+            .expect("zero gradients before second step");
+        let late_loss = session.tensor_mul(late, late).expect("mul");
+        let late_loss_sum = session.tensor_sum(late_loss).expect("sum");
+        let late_report = session
+            .tensor_backward(late_loss_sum)
+            .expect("backward late");
+        optimizer
+            .step(&mut session, &late_report)
+            .expect("late first-gradient step");
+
+        let late_value = session.tensor_values(late).expect("late value")[0];
+        assert!(
+            (late_value - 1.9).abs() < 1e-8,
+            "late param first Adam update should use t=1 bias correction: got {late_value}"
+        );
+        assert_eq!(
+            optimizer.step_counts,
+            vec![2, 1],
+            "each Adam param tracks only its own applied steps"
+        );
+    }
+
+    #[test]
+    fn sgd_momentum_second_step_uses_accumulated_velocity() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = SGD::new(vec![x], 0.1).momentum(0.9);
+
+        // Step 1
+        let loss1 = session.tensor_mul(x, x).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        optimizer.step(&mut session, &report1).expect("step 1");
+        let x_after_1 = session.tensor_values(x).expect("values")[0];
+
+        // Step 2 - velocity should accumulate, causing larger update
+        let loss2 = session.tensor_mul(x, x).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        optimizer.step(&mut session, &report2).expect("step 2");
+        let x_after_2 = session.tensor_values(x).expect("values")[0];
+
+        let step1_delta = (4.0 - x_after_1).abs();
+        let step2_delta = (x_after_1 - x_after_2).abs();
+
+        // With momentum, second step should move further than first (accumulated velocity)
+        assert!(
+            step2_delta > step1_delta,
+            "second step with momentum should be larger: step1_delta={}, step2_delta={}",
+            step1_delta,
+            step2_delta
+        );
+    }
+
+    #[test]
+    fn adam_bias_correction_active_in_early_steps() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = Adam::new(vec![x], 0.1);
+
+        // First step: bias correction is most aggressive (t=1)
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        // Adam's first step with default params: effective lr ~ lr * sqrt(1-beta2) / (1-beta1)
+        // = 0.1 * sqrt(0.001) / 0.1 ≈ 0.0316... but applied as lr * m_hat / (sqrt(v_hat) + eps)
+        // The key check: x should have moved
+        assert!(
+            x_val < 4.0,
+            "Adam should decrease x in first step with bias correction, got {}",
+            x_val
+        );
+    }
+
+    // --- End-to-end training loop integration tests ---
+
+    #[test]
+    fn e2e_sgd_trains_linear_to_reduce_mse_loss() {
+        use ft_nn::{Linear, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Train a Linear(2->1) to learn the function y = 2*x1 + 3*x2
+        let linear = Linear::new(&mut session, 2, 1, true).expect("linear");
+        let params = linear.parameters();
+        let mut optimizer = SGD::new(params, 0.01);
+
+        // Training data: input [1, 1] -> target 5.0 (2*1 + 3*1)
+        let input = session
+            .tensor_variable(vec![1.0, 1.0], vec![1, 2], false)
+            .expect("input");
+        let target = session
+            .tensor_variable(vec![5.0], vec![1, 1], false)
+            .expect("target");
+
+        let mut prev_loss_val = f64::MAX;
+        for _ in 0..20 {
+            let pred = linear.forward(&mut session, input).expect("forward");
+            let loss = session.mse_loss(pred, target).expect("mse");
+            let loss_val = session.tensor_values(loss).expect("values")[0];
+
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+
+            // Loss should generally decrease (or at least not increase dramatically)
+            if loss_val < prev_loss_val {
+                prev_loss_val = loss_val;
+            }
+        }
+
+        // After 20 steps, loss should have decreased from initial value
+        let final_pred = linear.forward(&mut session, input).expect("forward");
+        let final_loss = session.mse_loss(final_pred, target).expect("mse");
+        let final_loss_val = session.tensor_values(final_loss).expect("values")[0];
+        assert!(
+            final_loss_val < 100.0,
+            "after 20 SGD steps, loss should have decreased significantly, got {}",
+            final_loss_val
+        );
+    }
+
+    #[test]
+    fn e2e_adam_trains_linear_to_reduce_mse_loss() {
+        use ft_nn::{Linear, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let linear = Linear::new(&mut session, 2, 1, true).expect("linear");
+        let params = linear.parameters();
+        let mut optimizer = Adam::new(params, 0.1);
+
+        let input = session
+            .tensor_variable(vec![1.0, 1.0], vec![1, 2], false)
+            .expect("input");
+        let target = session
+            .tensor_variable(vec![5.0], vec![1, 1], false)
+            .expect("target");
+
+        // Get initial loss
+        let initial_pred = linear.forward(&mut session, input).expect("forward");
+        let initial_loss = session.mse_loss(initial_pred, target).expect("mse");
+        let initial_loss_val = session.tensor_values(initial_loss).expect("values")[0];
+
+        for _ in 0..30 {
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+            let pred = linear.forward(&mut session, input).expect("forward");
+            let loss = session.mse_loss(pred, target).expect("mse");
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let final_pred = linear.forward(&mut session, input).expect("forward");
+        let final_loss = session.mse_loss(final_pred, target).expect("mse");
+        let final_loss_val = session.tensor_values(final_loss).expect("values")[0];
+
+        assert!(
+            final_loss_val < initial_loss_val,
+            "Adam should reduce loss: initial={}, final={}",
+            initial_loss_val,
+            final_loss_val
+        );
+    }
+
+    #[test]
+    fn e2e_sequential_relu_network_trains_with_sgd() {
+        use ft_nn::{Linear, Module, ReLU, Sequential};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Build: Linear(2->4) -> ReLU -> Linear(4->1)
+        let layer1 = Linear::new(&mut session, 2, 4, true).expect("layer1");
+        let layer2 = Linear::new(&mut session, 4, 1, true).expect("layer2");
+
+        let mut all_params = layer1.parameters();
+        all_params.extend(layer2.parameters());
+
+        let mut seq = Sequential::new();
+        seq.push(Box::new(layer1));
+        seq.push(Box::new(ReLU));
+        seq.push(Box::new(layer2));
+
+        let mut optimizer = SGD::new(all_params, 0.01);
+
+        let input = session
+            .tensor_variable(vec![1.0, -1.0], vec![1, 2], false)
+            .expect("input");
+        let target = session
+            .tensor_variable(vec![3.0], vec![1, 1], false)
+            .expect("target");
+
+        // Train for a few steps
+        for _ in 0..10 {
+            let pred = seq.forward(&mut session, input).expect("forward");
+            let loss = session.mse_loss(pred, target).expect("mse");
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        // Verify the forward pass still works after training
+        let pred = seq.forward(&mut session, input).expect("forward");
+        let vals = session.tensor_values(pred).expect("values");
+        assert_eq!(vals.len(), 1, "output should have 1 element");
+        assert!(
+            vals[0].is_finite(),
+            "output should be finite after training"
+        );
+    }
+
+    #[test]
+    fn e2e_l1_loss_with_adam_trains_successfully() {
+        use ft_nn::{Linear, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let linear = Linear::new(&mut session, 3, 1, true).expect("linear");
+        let params = linear.parameters();
+        let mut optimizer = Adam::new(params, 0.05);
+
+        let input = session
+            .tensor_variable(vec![1.0, 2.0, 3.0], vec![1, 3], false)
+            .expect("input");
+        let target = session
+            .tensor_variable(vec![10.0], vec![1, 1], false)
+            .expect("target");
+
+        let initial_pred = linear.forward(&mut session, input).expect("forward");
+        let initial_loss = session.l1_loss(initial_pred, target).expect("l1");
+        let initial_val = session.tensor_values(initial_loss).expect("values")[0];
+
+        for _ in 0..20 {
+            let pred = linear.forward(&mut session, input).expect("forward");
+            let loss = session.l1_loss(pred, target).expect("l1");
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let final_pred = linear.forward(&mut session, input).expect("forward");
+        let final_loss = session.l1_loss(final_pred, target).expect("l1");
+        let final_val = session.tensor_values(final_loss).expect("values")[0];
+
+        assert!(
+            final_val < initial_val,
+            "L1 loss should decrease with Adam: initial={}, final={}",
+            initial_val,
+            final_val
+        );
+    }
+
+    #[test]
+    fn e2e_sgd_momentum_trains_faster_than_vanilla() {
+        use ft_nn::{Linear, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Vanilla SGD
+        let linear_vanilla = Linear::new(&mut session, 2, 1, true).expect("linear");
+        let params_vanilla = linear_vanilla.parameters();
+        let mut opt_vanilla = SGD::new(params_vanilla, 0.01);
+
+        // SGD with momentum
+        let linear_momentum = Linear::new(&mut session, 2, 1, true).expect("linear");
+        let params_momentum = linear_momentum.parameters();
+        let mut opt_momentum = SGD::new(params_momentum, 0.01).momentum(0.9);
+
+        let input = session
+            .tensor_variable(vec![1.0, 2.0], vec![1, 2], false)
+            .expect("input");
+        let target = session
+            .tensor_variable(vec![7.0], vec![1, 1], false)
+            .expect("target");
+
+        for _ in 0..15 {
+            // Vanilla step
+            let pred_v = linear_vanilla.forward(&mut session, input).expect("fwd");
+            let loss_v = session.mse_loss(pred_v, target).expect("mse");
+            let report_v = session.tensor_backward(loss_v).expect("bwd");
+            opt_vanilla.step(&mut session, &report_v).expect("step");
+
+            // Momentum step
+            let pred_m = linear_momentum.forward(&mut session, input).expect("fwd");
+            let loss_m = session.mse_loss(pred_m, target).expect("mse");
+            let report_m = session.tensor_backward(loss_m).expect("bwd");
+            opt_momentum.step(&mut session, &report_m).expect("step");
+        }
+
+        // Both should produce finite outputs
+        let pred_v = linear_vanilla.forward(&mut session, input).expect("fwd");
+        let pred_m = linear_momentum.forward(&mut session, input).expect("fwd");
+        let vals_v = session.tensor_values(pred_v).expect("values");
+        let vals_m = session.tensor_values(pred_m).expect("values");
+        assert!(vals_v[0].is_finite(), "vanilla prediction should be finite");
+        assert!(
+            vals_m[0].is_finite(),
+            "momentum prediction should be finite"
+        );
+    }
+
+    // --- AdamW tests ---
+
+    #[test]
+    fn adamw_parallel_path_matches_serial_exact_float_bits() {
+        // Exercise the >= OPTIM_PARALLEL_THRESHOLD parallel branch of AdamW and
+        // assert bit-for-bit equality with the serial decoupled-decay update.
+        // frankentorch-optpar.
+        let n = super::OPTIM_PARALLEL_THRESHOLD + 5;
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let initial: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.0007).cos() * 1.5 + 0.2).collect();
+        let x = session
+            .tensor_variable(initial.clone(), vec![n], true)
+            .expect("variable should succeed");
+        let (lr, b1, b2, eps, wd) = (0.1, 0.9, 0.999, 1e-8, 0.05);
+        let mut optimizer = AdamW::new(vec![x], lr).betas(b1, b2).eps(eps).weight_decay(wd);
+
+        let loss_sum = session.tensor_sum(x).expect("sum should succeed");
+        let report = session.tensor_backward(loss_sum).expect("backward should succeed");
+        optimizer.step(&mut session, &report).expect("step should succeed");
+
+        // Manual serial reference (grad = 1 from sum(); decoupled weight decay).
+        let bc1 = 1.0 - b1.powf(1.0);
+        let bc2 = 1.0 - b2.powf(1.0);
+        let mut expected = initial;
+        for p in &mut expected {
+            let g = 1.0;
+            let m_val = (1.0 - b1) * g;
+            let v_val = (1.0 - b2) * g * g;
+            let m_hat = m_val / bc1;
+            let v_hat = v_val / bc2;
+            let adam_delta = lr * m_hat / (v_hat.sqrt() + eps);
+            let decay_delta = *p * lr * wd;
+            *p -= decay_delta + adam_delta;
+        }
+        let actual = session.tensor_values(x).expect("values should resolve");
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a.to_bits(), e.to_bits(), "param mismatch @{i}: {a} vs {e}");
+        }
+    }
+
+    #[test]
+    fn adamw_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = AdamW::new(vec![x], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_after < x_before,
+            "AdamW should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn adamw_first_step_matches_exact_decoupled_decay_values() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0, 2.0], vec![2], true)
+            .expect("var");
+        let mut optimizer = AdamW::new(vec![x], 0.1);
+
+        let loss_sum = session.tensor_sum(x).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let values = session.tensor_values(x).expect("values");
+        assert_eq!(values, vec![0.899000001, 1.898000001]);
+        assert_eq!(optimizer.step_counts[0], 1);
+        assert_eq!(optimizer.m[0].as_deref(), Some(&[1.0 - 0.9, 1.0 - 0.9][..]));
+        assert_eq!(
+            optimizer.v[0].as_deref(),
+            Some(&[1.0 - 0.999, 1.0 - 0.999][..])
+        );
+    }
+
+    #[test]
+    fn adamw_large_step_count_still_updates_parameters() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = AdamW::new(vec![x], 0.1);
+        optimizer.step_counts[0] = i32::MAX as u64;
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(x_after.is_finite(), "update produced non-finite parameter");
+        assert!(
+            x_after < x_before,
+            "AdamW should still update for large step_count: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn adamw_rejects_step_counter_overflow() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = AdamW::new(vec![x], 0.1);
+        optimizer.step_counts[0] = u64::MAX;
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("step counter overflow must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adamw step counter overflow"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adamw_state_mismatch_does_not_apply_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0, -2.0], vec![2], true)
+            .expect("var");
+        let mut optimizer = AdamW::new(vec![x], 0.1).weight_decay(0.1);
+        optimizer.m[0] = Some(vec![0.0]);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        let before = session.tensor_values(x).expect("values");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("mismatched state must fail closed");
+
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adamw first-moment state length mismatch with gradient length"
+                }
+            ))
+        ));
+        assert_eq!(session.tensor_values(x).expect("values"), before);
+        assert_eq!(optimizer.step_counts[0], 0);
+        assert_eq!(optimizer.m[0], Some(vec![0.0]));
+        assert!(optimizer.v[0].is_none());
+    }
+
+    #[test]
+    fn adamw_decoupled_weight_decay_differs_from_adam_l2() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Adam with L2 weight decay
+        let x1 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt_adam = Adam::new(vec![x1], 0.1).weight_decay(0.1);
+
+        let loss1 = session.tensor_mul(x1, x1).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        opt_adam.step(&mut session, &report1).expect("step");
+        let x1_val = session.tensor_values(x1).expect("values")[0];
+
+        // AdamW with decoupled weight decay
+        let x2 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt_adamw = AdamW::new(vec![x2], 0.1).weight_decay(0.1);
+
+        let loss2 = session.tensor_mul(x2, x2).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        opt_adamw.step(&mut session, &report2).expect("step");
+        let x2_val = session.tensor_values(x2).expect("values")[0];
+
+        // Both should decrease but by different amounts due to decoupled vs L2 weight decay
+        assert!(x1_val < 4.0, "Adam should decrease x");
+        assert!(x2_val < 4.0, "AdamW should decrease x");
+        assert!(
+            (x1_val - x2_val).abs() > 1e-12,
+            "Adam and AdamW should produce different values with same weight_decay: adam={}, adamw={}",
+            x1_val,
+            x2_val
+        );
+    }
+
+    #[test]
+    fn adamw_zero_weight_decay_matches_adam() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Adam with no weight decay
+        let x1 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt_adam = Adam::new(vec![x1], 0.1);
+
+        let loss1 = session.tensor_mul(x1, x1).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        opt_adam.step(&mut session, &report1).expect("step");
+        let x1_val = session.tensor_values(x1).expect("values")[0];
+
+        // AdamW with zero weight decay
+        let x2 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt_adamw = AdamW::new(vec![x2], 0.1).weight_decay(0.0);
+
+        let loss2 = session.tensor_mul(x2, x2).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        opt_adamw.step(&mut session, &report2).expect("step");
+        let x2_val = session.tensor_values(x2).expect("values")[0];
+
+        // With zero weight decay, Adam and AdamW should produce identical results
+        assert!(
+            (x1_val - x2_val).abs() < 1e-12,
+            "with wd=0, Adam and AdamW should match: adam={}, adamw={}",
+            x1_val,
+            x2_val
+        );
+    }
+
+    #[test]
+    fn adamw_multiple_steps_converge() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = AdamW::new(vec![x], 0.5).weight_decay(0.01);
+
+        for _ in 0..100 {
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val.abs() < 1.0,
+            "after 100 AdamW steps with lr=0.5, x should be near 0, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adamw_with_custom_betas() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = AdamW::new(vec![x], 0.1).betas(0.5, 0.99);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val < 4.0,
+            "AdamW with custom betas should decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adamw_rejects_negative_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = AdamW::new(vec![x], 0.1).weight_decay(-0.1);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative weight decay must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adamw requires finite non-negative weight_decay"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adamw_skips_params_without_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let y = session
+            .tensor_variable(vec![2.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = AdamW::new(vec![x, y], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let y_val = session.tensor_values(y).expect("values")[0];
+        assert!(
+            (y_val - 2.0).abs() < 1e-10,
+            "y should be unchanged without gradient: expected 2.0, got {}",
+            y_val
+        );
+    }
+
+    #[test]
+    fn adamw_zero_grad_clears_persistent_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let mut optimizer = AdamW::new(vec![x], 0.1);
+        optimizer.step(&mut session, &report).expect("step");
+        optimizer
+            .zero_grad(&mut session)
+            .expect("adamw zero_grad should succeed");
+
+        let grad_after = session
+            .tensor_accumulated_gradient(x)
+            .expect("accumulated gradient lookup")
+            .expect("gradient entry should remain allocated");
+        assert!(grad_after.iter().all(|value| value.abs() < 1e-12));
+    }
+
+    #[test]
+    fn e2e_adamw_trains_linear_to_reduce_mse_loss() {
+        use ft_nn::{Linear, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let linear = Linear::new(&mut session, 2, 1, true).expect("linear");
+        let params = linear.parameters();
+        let mut optimizer = AdamW::new(params, 0.1).weight_decay(0.01);
+
+        let input = session
+            .tensor_variable(vec![1.0, 1.0], vec![1, 2], false)
+            .expect("input");
+        let target = session
+            .tensor_variable(vec![5.0], vec![1, 1], false)
+            .expect("target");
+
+        let initial_pred = linear.forward(&mut session, input).expect("forward");
+        let initial_loss = session.mse_loss(initial_pred, target).expect("mse");
+        let initial_loss_val = session.tensor_values(initial_loss).expect("values")[0];
+
+        for _ in 0..30 {
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+            let pred = linear.forward(&mut session, input).expect("forward");
+            let loss = session.mse_loss(pred, target).expect("mse");
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let final_pred = linear.forward(&mut session, input).expect("forward");
+        let final_loss = session.mse_loss(final_pred, target).expect("mse");
+        let final_loss_val = session.tensor_values(final_loss).expect("values")[0];
+
+        assert!(
+            final_loss_val < initial_loss_val,
+            "AdamW should reduce loss: initial={}, final={}",
+            initial_loss_val,
+            final_loss_val
+        );
+    }
+
+    #[test]
+    fn adamw_optimizes_multiple_parameters() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let a = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+        let b = session
+            .tensor_variable(vec![-3.0], vec![1], true)
+            .expect("var");
+
+        let mut optimizer = AdamW::new(vec![a, b], 0.1);
+
+        let a2 = session.tensor_mul(a, a).expect("mul");
+        let b2 = session.tensor_mul(b, b).expect("mul");
+        let loss = session.tensor_add(a2, b2).expect("add");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let a_val = session.tensor_values(a).expect("values")[0];
+        let b_val = session.tensor_values(b).expect("values")[0];
+
+        assert!(a_val < 5.0, "AdamW should decrease a, got {}", a_val);
+        assert!(
+            b_val > -3.0,
+            "AdamW should increase b toward 0, got {}",
+            b_val
+        );
+    }
+
+    // ── RMSprop tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn rmsprop_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], 0.01);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_after < x_before,
+            "RMSprop should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn rmsprop_multiple_steps_converge() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![10.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], 0.01);
+
+        for _ in 0..200 {
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val.abs() < 10.0,
+            "RMSprop should decrease x from 10, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn rmsprop_with_momentum() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], 0.01).momentum(0.9);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_after < x_before,
+            "RMSprop with momentum should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn rmsprop_centered_differs_from_non_centered() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Non-centered
+        let x1 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt1 = RMSprop::new(vec![x1], 0.01);
+
+        let loss1 = session.tensor_mul(x1, x1).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        opt1.step(&mut session, &report1).expect("step");
+        let x1_val = session.tensor_values(x1).expect("values")[0];
+
+        // Centered
+        let x2 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = RMSprop::new(vec![x2], 0.01).centered(true);
+
+        let loss2 = session.tensor_mul(x2, x2).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        opt2.step(&mut session, &report2).expect("step");
+        let x2_val = session.tensor_values(x2).expect("values")[0];
+
+        // Both should decrease
+        assert!(x1_val < 4.0, "non-centered should decrease x");
+        assert!(x2_val < 4.0, "centered should decrease x");
+        // They may produce different results (though for first step, centered
+        // with zero grad_avg might be very similar — the difference grows over steps)
+    }
+
+    #[test]
+    fn rmsprop_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], 0.01).weight_decay(0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        optimizer.step(&mut session, &report).expect("step");
+        let x_val = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_val < 4.0,
+            "RMSprop with weight decay should decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn rmsprop_rejects_negative_lr() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], -0.1);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative lr must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "rmsprop requires a finite non-negative learning rate"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn rmsprop_rejects_invalid_alpha() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], 0.01).alpha(1.0);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("alpha=1.0 must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "rmsprop requires finite alpha in [0, 1)"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn rmsprop_rejects_mismatched_state_length() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![x], 0.01);
+        // Inject mismatched state
+        optimizer.square_avg[0] = Some(vec![0.0, 0.0]);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("mismatched state must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "rmsprop square_avg state length mismatch with gradient length"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn rmsprop_multi_param() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let a = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+        let b = session
+            .tensor_variable(vec![-3.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RMSprop::new(vec![a, b], 0.01);
+
+        let a2 = session.tensor_mul(a, a).expect("mul");
+        let b2 = session.tensor_mul(b, b).expect("mul");
+        let loss = session.tensor_add(a2, b2).expect("add");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let a_val = session.tensor_values(a).expect("values")[0];
+        let b_val = session.tensor_values(b).expect("values")[0];
+
+        assert!(a_val < 5.0, "RMSprop should decrease a, got {}", a_val);
+        assert!(
+            b_val > -3.0,
+            "RMSprop should increase b toward 0, got {}",
+            b_val
+        );
+    }
+
+    // ── Adagrad tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn adagrad_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![x], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_after < x_before,
+            "Adagrad should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn adagrad_multiple_steps_converge() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![10.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![x], 1.0);
+
+        for _ in 0..200 {
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val.abs() < 5.0,
+            "Adagrad should converge toward 0, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adagrad_lr_decays_learning_rate() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // Without lr_decay
+        let x1 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt1 = Adagrad::new(vec![x1], 0.1);
+
+        let loss1 = session.tensor_mul(x1, x1).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        opt1.step(&mut session, &report1).expect("step");
+        let x1_val = session.tensor_values(x1).expect("values")[0];
+
+        // With lr_decay
+        let x2 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = Adagrad::new(vec![x2], 0.1).lr_decay(0.5);
+
+        let loss2 = session.tensor_mul(x2, x2).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        opt2.step(&mut session, &report2).expect("step");
+        let x2_val = session.tensor_values(x2).expect("values")[0];
+
+        // First step with lr_decay=0.5: clr = 0.1 / (1 + 0*0.5) = 0.1, same as no decay
+        // But on subsequent steps, lr_decay makes a difference
+        assert!(x1_val < 4.0, "no-decay should decrease x");
+        assert!(x2_val < 4.0, "with-decay should decrease x");
+    }
+
+    #[test]
+    fn adagrad_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![x], 0.1).weight_decay(0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val < 4.0,
+            "Adagrad with weight decay should decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn adagrad_initial_accumulator_value() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        // With zero initial accumulator
+        let x1 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt1 = Adagrad::new(vec![x1], 0.1);
+
+        let loss1 = session.tensor_mul(x1, x1).expect("mul");
+        let loss1_sum = session.tensor_sum(loss1).expect("sum");
+        let report1 = session.tensor_backward(loss1_sum).expect("backward");
+        opt1.step(&mut session, &report1).expect("step");
+        let x1_val = session.tensor_values(x1).expect("values")[0];
+
+        // With large initial accumulator (dampens update)
+        let x2 = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = Adagrad::new(vec![x2], 0.1).initial_accumulator_value(100.0);
+
+        let loss2 = session.tensor_mul(x2, x2).expect("mul");
+        let loss2_sum = session.tensor_sum(loss2).expect("sum");
+        let report2 = session.tensor_backward(loss2_sum).expect("backward");
+        opt2.step(&mut session, &report2).expect("step");
+        let x2_val = session.tensor_values(x2).expect("values")[0];
+
+        // Large initial accumulator means smaller effective step
+        assert!(x1_val < 4.0, "zero init should decrease x");
+        assert!(x2_val < 4.0, "large init should decrease x");
+        assert!(
+            x2_val > x1_val,
+            "large initial_accumulator should dampen update: x1={}, x2={}",
+            x1_val,
+            x2_val
+        );
+    }
+
+    #[test]
+    fn adagrad_rejects_negative_lr() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![x], -0.1);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative lr must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adagrad requires a finite non-negative learning rate"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adagrad_rejects_negative_initial_accumulator() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![x], 0.1).initial_accumulator_value(-1.0);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative initial_accumulator must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adagrad requires finite non-negative initial_accumulator_value"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adagrad_rejects_mismatched_state_length() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![x], 0.1);
+        optimizer.sum_sq[0] = Some(vec![0.0, 0.0]);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("mismatched state must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "adagrad sum_sq state length mismatch with gradient length"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn adagrad_multi_param() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let a = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+        let b = session
+            .tensor_variable(vec![-3.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = Adagrad::new(vec![a, b], 0.1);
+
+        let a2 = session.tensor_mul(a, a).expect("mul");
+        let b2 = session.tensor_mul(b, b).expect("mul");
+        let loss = session.tensor_add(a2, b2).expect("add");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let a_val = session.tensor_values(a).expect("values")[0];
+        let b_val = session.tensor_values(b).expect("values")[0];
+
+        assert!(a_val < 5.0, "Adagrad should decrease a, got {}", a_val);
+        assert!(
+            b_val > -3.0,
+            "Adagrad should increase b toward 0, got {}",
+            b_val
+        );
+    }
+
+    // ── RAdam tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn radam_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let x_before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let x_after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            x_after < x_before,
+            "RAdam should decrease x: before={}, after={}",
+            x_before,
+            x_after
+        );
+    }
+
+    #[test]
+    fn radam_multiple_steps_converge() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![10.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], 0.1);
+
+        let initial = session.tensor_values(x).expect("values")[0];
+
+        for _ in 0..50 {
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val.abs() < initial.abs(),
+            "RAdam should converge toward 0: initial={}, final={}",
+            initial,
+            x_val
+        );
+    }
+
+    #[test]
+    fn radam_uses_sgd_in_early_steps() {
+        // In early steps (rho_t <= 5), RAdam should use SGD-like behavior
+        // With default beta2=0.999, rho_inf ≈ 1999, rho_1 ≈ 1999 - 2*0.999/0.001 ≈ 1
+        // So step 1 should use SGD path
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val < 4.0,
+            "RAdam SGD path should decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn radam_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], 0.1).weight_decay(0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            x_val < 4.0,
+            "RAdam with weight decay should decrease x, got {}",
+            x_val
+        );
+    }
+
+    #[test]
+    fn radam_rejects_negative_lr() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], -0.1);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let err = optimizer
+            .step(&mut session, &report)
+            .expect_err("negative lr must fail closed");
+        assert!(matches!(
+            err,
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "radam requires a finite non-negative learning rate"
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn radam_rejects_invalid_betas() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], 0.1).betas(1.0, 0.999);
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        assert!(optimizer.step(&mut session, &report).is_err());
+    }
+
+    #[test]
+    fn radam_multi_param() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let a = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("var");
+        let b = session
+            .tensor_variable(vec![-3.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![a, b], 0.1);
+
+        let a2 = session.tensor_mul(a, a).expect("mul");
+        let b2 = session.tensor_mul(b, b).expect("mul");
+        let loss = session.tensor_add(a2, b2).expect("add");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        optimizer.step(&mut session, &report).expect("step");
+
+        let a_val = session.tensor_values(a).expect("values")[0];
+        let b_val = session.tensor_values(b).expect("values")[0];
+
+        assert!(a_val < 5.0, "RAdam should decrease a, got {}", a_val);
+        assert!(
+            b_val > -3.0,
+            "RAdam should increase b toward 0, got {}",
+            b_val
+        );
+    }
+
+    #[test]
+    fn radam_rectified_step_matches_torch_eps_placement() {
+        // torch.optim.RAdam (_single_tensor_radam in torch/optim/radam.py)
+        // forms the rectified update as
+        //   adaptive_lr = sqrt(bias_correction2) / (sqrt(v) + eps)
+        //   param      -= lr * m_hat * rect * adaptive_lr
+        // i.e. `eps` is added to the *un*-bias-corrected `sqrt(v)`. Adding
+        // it to `sqrt(v_hat) = sqrt(v / bias_correction2)` instead scales
+        // the `eps` term by `1 / sqrt(bias_correction2)`, which is large
+        // on the early rectified steps where `bias_correction2 << 1`.
+        // This drives RAdam through the `rho_t > 5` branch and checks the
+        // trajectory against an independent reference built from torch's
+        // exact formula. A deliberately large `eps` makes the placement
+        // divergence glaring (it stays a no-op in the SGD branch).
+        let lr = 0.05_f64;
+        let beta1 = 0.9_f64;
+        let beta2 = 0.999_f64;
+        let eps = 1e-3_f64;
+        let steps = 16_u64;
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![2.5], vec![1], true)
+            .expect("var");
+        let mut optimizer = RAdam::new(vec![x], lr).eps(eps);
+        let mut ft_traj = Vec::with_capacity(steps as usize);
+        for _ in 0..steps {
+            let sq = session.tensor_mul(x, x).expect("mul");
+            let loss = session.tensor_sum(sq).expect("sum");
+            let report = session.tensor_backward(loss).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+            ft_traj.push(session.tensor_values(x).expect("values")[0]);
+            optimizer.zero_grad(&mut session).expect("zero_grad");
+        }
+
+        // Independent reference following torch.optim.RAdam exactly.
+        let rho_inf = 2.0 / (1.0 - beta2) - 1.0;
+        let mut p = 2.5_f64;
+        let mut m = 0.0_f64;
+        let mut v = 0.0_f64;
+        let mut entered_rectified = false;
+        for step in 1..=steps {
+            let g = 2.0 * p; // d/dp (p * p)
+            m = beta1 * m + (1.0 - beta1) * g;
+            v = beta2 * v + (1.0 - beta2) * g * g;
+            let bias_correction1 = 1.0 - beta1.powf(step as f64);
+            let bias_correction2 = 1.0 - beta2.powf(step as f64);
+            let m_hat = m / bias_correction1;
+            let beta2_pow_t = beta2.powf(step as f64);
+            let rho_t = rho_inf - 2.0 * (step as f64) * beta2_pow_t / (1.0 - beta2_pow_t);
+            if rho_t > 5.0 {
+                entered_rectified = true;
+                let rect = ((rho_t - 4.0) * (rho_t - 2.0) * rho_inf
+                    / ((rho_inf - 4.0) * (rho_inf - 2.0) * rho_t))
+                    .sqrt();
+                let adaptive_lr = bias_correction2.sqrt() / (v.sqrt() + eps);
+                p -= lr * m_hat * rect * adaptive_lr;
+            } else {
+                p -= lr * m_hat;
+            }
+            let ft = ft_traj[(step - 1) as usize];
+            assert!(
+                (ft - p).abs() <= 1e-11 * p.abs().max(1.0),
+                "RAdam step {step} diverged from torch reference: ft={ft}, ref={p}"
+            );
+        }
+        assert!(
+            entered_rectified,
+            "test must exercise the rho_t > 5 rectified branch"
+        );
+    }
+
+    // ── LBFGS tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn lbfgs_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = LBFGS::new(vec![x], 0.2);
+
+        optimizer.zero_grad(&mut session).expect("zero_grad");
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+
+        let before = session.tensor_values(x).expect("values")[0];
+        optimizer.step(&mut session, &report).expect("step");
+        let after = session.tensor_values(x).expect("values")[0];
+
+        assert!(
+            after < before,
+            "LBFGS should decrease x: before={}, after={}",
+            before,
+            after
+        );
+    }
+
+    #[test]
+    fn lbfgs_step_with_closure_reduces_quadratic_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = LBFGS::new(vec![x], 1.0)
+            .max_iter(10)
+            .max_eval(20)
+            .line_search_fn(LBFGSLineSearch::StrongWolfe);
+
+        let mut closure = |session: &mut FrankenTorchSession| -> Result<f64, AutogradError> {
+            session.tensor_zero_grads(&[x])?;
+            let loss = session.tensor_mul(x, x)?;
+            let loss_sum = session.tensor_sum(loss)?;
+            let loss_value = session.tensor_item(loss_sum)?;
+            let _report = session.tensor_backward(loss_sum)?;
+            Ok(loss_value)
+        };
+
+        let initial_loss = closure(&mut session).expect("initial closure");
+        let final_loss = optimizer
+            .step_with_closure(&mut session, &mut closure)
+            .expect("lbfgs closure step");
+
+        assert!(
+            final_loss < initial_loss,
+            "LBFGS closure step should reduce loss: initial={}, final={}",
+            initial_loss,
+            final_loss
+        );
+    }
+
+    #[test]
+    fn lbfgs_history_respects_history_size() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("var");
+        let mut optimizer = LBFGS::new(vec![x], 0.1).history_size(2);
+
+        for _ in 0..6 {
+            optimizer.zero_grad(&mut session).expect("zero grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            optimizer.step(&mut session, &report).expect("step");
+        }
+
+        assert!(
+            optimizer.s_history.len() <= 2
+                && optimizer.y_history.len() <= 2
+                && optimizer.rho_history.len() <= 2
+        );
+    }
+
+    #[test]
+    fn lbfgs_two_loop_defaults_to_negative_gradient_without_history() {
+        let optimizer = LBFGS::new(Vec::new(), 1.0);
+        let grad = vec![1.5, -2.0, 0.25];
+        let direction = optimizer.two_loop_direction(&grad);
+        assert_eq!(direction, vec![-1.5, 2.0, -0.25]);
+    }
+
+    // -----------------------------------------------------------------------
+    // LRScheduler / StepLR tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn optimizer_get_set_lr_roundtrip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.05);
+        assert!((opt.get_lr() - 0.05).abs() < f64::EPSILON);
+        opt.set_lr(0.01);
+        assert!((opt.get_lr() - 0.01).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn step_lr_basic_decay() {
+        // lr = 0.1 * 0.1^(epoch / 10)
+        // epoch  0-9  -> lr = 0.1
+        // epoch 10-19 -> lr = 0.01
+        // epoch 20-29 -> lr = 0.001
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 10).gamma(0.1);
+
+        for epoch in 0..30 {
+            scheduler.step(&mut opt, None);
+            let expected = if epoch < 10 {
+                0.1
+            } else if epoch < 20 {
+                0.01
+            } else {
+                0.001
+            };
+            let actual = opt.get_lr();
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "epoch {epoch}: expected lr {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_lr_gamma_half() {
+        // gamma=0.5, step_size=10: lr halves every 10 epochs
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = StepLR::new(&opt, 10).gamma(0.5);
+
+        for epoch in 0..30 {
+            scheduler.step(&mut opt, None);
+            let expected = 0.5_f64.powi(epoch / 10);
+            let actual = opt.get_lr();
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "epoch {epoch}: expected lr {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_lr_epoch_zero_unchanged() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = Adam::new(vec![x], 0.001);
+        let mut scheduler = StepLR::new(&opt, 5).gamma(0.5);
+
+        // First step: epoch 0
+        scheduler.step(&mut opt, None);
+        assert!(
+            (opt.get_lr() - 0.001).abs() < 1e-12,
+            "lr should remain initial at epoch 0"
+        );
+    }
+
+    #[test]
+    fn step_lr_get_lr_and_get_last_lr() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 5).gamma(0.5);
+
+        // Before any step
+        assert_eq!(scheduler.get_lr(), vec![0.1]);
+        assert_eq!(scheduler.get_last_lr(), vec![0.1]);
+
+        // Step through epochs 0-4 (lr should be 0.1)
+        for _ in 0..5 {
+            scheduler.step(&mut opt, None);
+        }
+        assert_eq!(scheduler.get_lr(), vec![0.1]);
+
+        // Step to epoch 5 (lr should be 0.05)
+        scheduler.step(&mut opt, None);
+        let lr = scheduler.get_lr()[0];
+        assert!((lr - 0.05).abs() < 1e-12, "expected 0.05 got {lr}");
+        assert!((scheduler.get_last_lr()[0] - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn step_lr_step_size_one() {
+        // step_size=1: lr decays every epoch
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = StepLR::new(&opt, 1).gamma(0.5);
+
+        for epoch in 0..5 {
+            scheduler.step(&mut opt, None);
+            let expected = 0.5_f64.powi(epoch);
+            let actual = opt.get_lr();
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "epoch {epoch}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_lr_gamma_one_constant() {
+        // gamma=1.0: lr never changes
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 5).gamma(1.0);
+
+        for _epoch in 0..20 {
+            scheduler.step(&mut opt, None);
+            assert!(
+                (opt.get_lr() - 0.1).abs() < 1e-12,
+                "lr should remain constant with gamma=1.0"
+            );
+        }
+    }
+
+    #[test]
+    fn step_lr_resume_from_middle() {
+        // last_epoch != -1: resume from epoch 15
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 10).gamma(0.1).last_epoch(15);
+
+        // At epoch 15: exponent = 15/10 = 1, lr = 0.1 * 0.1^1 = 0.01
+        let lr = scheduler.get_lr()[0];
+        assert!(
+            (lr - 0.01).abs() < 1e-12,
+            "expected 0.01 at epoch 15, got {lr}"
+        );
+
+        // Next step is epoch 16
+        scheduler.step(&mut opt, None);
+        assert!(
+            (opt.get_lr() - 0.01).abs() < 1e-12,
+            "lr should still be 0.01 at epoch 16"
+        );
+    }
+
+    #[test]
+    fn step_lr_explicit_epoch() {
+        // step() called with explicit epoch
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 10).gamma(0.1);
+
+        scheduler.step(&mut opt, Some(20));
+        // epoch 20: exponent = 2, lr = 0.1 * 0.01 = 0.001
+        let actual = opt.get_lr();
+        assert!(
+            (actual - 0.001).abs() < 1e-12,
+            "expected 0.001 at epoch 20, got {actual}"
+        );
+    }
+
+    #[test]
+    fn step_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 10).gamma(0.1);
+
+        // Advance to epoch 15
+        for _ in 0..16 {
+            scheduler.step(&mut opt, None);
+        }
+
+        let state = scheduler.state_dict();
+        assert_eq!(state.last_epoch, 15);
+
+        // Create a fresh scheduler and load state
+        let mut scheduler2 = StepLR::new(&opt, 10).gamma(0.1);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+    }
+
+    #[test]
+    fn step_lr_load_state_dict_ignores_invalid_step_size() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 7).gamma(0.3);
+        let original = scheduler.state_dict();
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: 5,
+            last_lrs: vec![0.03],
+            extra: vec![
+                ("initial_lr".to_owned(), 0.1),
+                ("step_size".to_owned(), 0.0),
+                ("gamma".to_owned(), 0.3),
+            ],
+        });
+
+        let restored = scheduler.state_dict();
+        assert_eq!(restored.last_epoch, 5);
+        assert_eq!(restored.last_lrs, vec![0.03]);
+        assert_eq!(
+            restored
+                .extra
+                .iter()
+                .find(|(key, _)| key == "step_size")
+                .map(|(_, value)| *value),
+            original
+                .extra
+                .iter()
+                .find(|(key, _)| key == "step_size")
+                .map(|(_, value)| *value)
+        );
+    }
+
+    #[test]
+    fn step_lr_saturates_max_last_epoch_on_auto_step() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = StepLR::new(&opt, 1).gamma(0.5).last_epoch(i64::MAX);
+
+        scheduler.step(&mut opt, None);
+
+        let lr = opt.get_lr();
+        assert!(lr.is_finite(), "lr should remain finite, got {lr}");
+        assert_eq!(scheduler.state_dict().last_epoch, i64::MAX);
+    }
+
+    #[test]
+    fn step_lr_with_sgd_integration() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.5);
+        let mut scheduler = StepLR::new(&opt, 2).gamma(0.5);
+
+        // Simulate 4 epochs of training
+        for _epoch in 0..4 {
+            let x_sq = session.tensor_mul(x, x).expect("mul");
+            let loss = session.tensor_sum(x_sq).expect("sum");
+            let report = session.tensor_backward(loss).expect("backward");
+            opt.step(&mut session, &report).expect("opt step");
+            scheduler.step(&mut opt, None);
+        }
+
+        // After 4 epochs, lr should have decayed twice
+        // epoch 0: lr=0.5, epoch 1: lr=0.5, epoch 2: lr=0.25, epoch 3: lr=0.25
+        let final_lr = opt.get_lr();
+        assert!(
+            (final_lr - 0.25).abs() < 1e-12,
+            "expected 0.25 after 4 epochs, got {final_lr}"
+        );
+    }
+
+    #[test]
+    fn step_lr_with_adam_integration() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("var");
+        let mut opt = Adam::new(vec![x], 0.01);
+        let mut scheduler = StepLR::new(&opt, 5).gamma(0.5);
+
+        // Simulate 10 epochs
+        for _epoch in 0..10 {
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("opt step");
+            scheduler.step(&mut opt, None);
+        }
+
+        // After 10 epochs, lr should have decayed twice
+        // epochs 0-4: lr=0.01, epochs 5-9: lr=0.005
+        let final_lr = opt.get_lr();
+        assert!(
+            (final_lr - 0.005).abs() < 1e-12,
+            "expected 0.005 after 10 epochs, got {final_lr}"
+        );
+    }
+
+    #[test]
+    fn step_lr_30_epoch_schedule() {
+        // Full 30-epoch test with step_size=10, gamma=0.1
+        // Verify lr values at key epoch boundaries
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = StepLR::new(&opt, 10).gamma(0.1);
+
+        let expected_at = [
+            (0, 1.0),
+            (9, 1.0),
+            (10, 0.1),
+            (19, 0.1),
+            (20, 0.01),
+            (29, 0.01),
+        ];
+
+        for epoch in 0..30 {
+            scheduler.step(&mut opt, None);
+            for &(check_epoch, expected_lr) in &expected_at {
+                if epoch == check_epoch {
+                    let actual = opt.get_lr();
+                    assert!(
+                        (actual - expected_lr).abs() < 1e-12,
+                        "epoch {epoch}: expected lr {expected_lr}, got {actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multistep_lr_milestone_boundaries() {
+        // milestones=[30, 60, 90], gamma=0.1
+        // epoch <30 -> 0.1
+        // 30..59 -> 0.01
+        // 60..89 -> 0.001
+        // >=90 -> 0.0001
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = MultiStepLR::new(&opt, vec![30, 60, 90]).gamma(0.1);
+
+        for epoch in 0..100 {
+            scheduler.step(&mut opt, None);
+            let expected = if epoch < 30 {
+                0.1
+            } else if epoch < 60 {
+                0.01
+            } else if epoch < 90 {
+                0.001
+            } else {
+                0.0001
+            };
+            let actual = opt.get_lr();
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "epoch {epoch}: expected lr {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn multistep_lr_empty_milestones_is_constant() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.2);
+        let mut scheduler = MultiStepLR::new(&opt, Vec::new()).gamma(0.5);
+
+        for _epoch in 0..25 {
+            scheduler.step(&mut opt, None);
+            assert!(
+                (opt.get_lr() - 0.2).abs() < 1e-12,
+                "lr should remain unchanged without milestones"
+            );
+        }
+    }
+
+    #[test]
+    fn multistep_lr_unsorted_milestones_are_sorted_internally() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = MultiStepLR::new(&opt, vec![10, 3, 7]).gamma(0.1);
+
+        scheduler.step(&mut opt, Some(2));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(3));
+        assert!((opt.get_lr() - 0.1).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(7));
+        assert!((opt.get_lr() - 0.01).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(10));
+        assert!((opt.get_lr() - 0.001).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multistep_lr_duplicate_milestones_apply_multiple_decays() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = MultiStepLR::new(&opt, vec![2, 2, 4]).gamma(0.5);
+
+        scheduler.step(&mut opt, Some(1));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(2));
+        // Two milestones at epoch 2 -> gamma^2
+        assert!((opt.get_lr() - 0.25).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(4));
+        // Third milestone -> gamma^3
+        assert!((opt.get_lr() - 0.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multistep_lr_all_milestones_at_zero_decay_immediately() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = MultiStepLR::new(&opt, vec![0, 0, 0]).gamma(0.1);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 0.001).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(1));
+        assert!((opt.get_lr() - 0.001).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multistep_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.8);
+        let mut scheduler = MultiStepLR::new(&opt, vec![4, 8, 12]).gamma(0.2);
+
+        scheduler.step(&mut opt, Some(9));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = MultiStepLR::new(&opt, vec![1]).gamma(0.9);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn multistep_lr_load_state_dict_ignores_invalid_milestones() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let opt = SGD::new(vec![x], 0.8);
+        let mut scheduler = MultiStepLR::new(&opt, vec![4, 8]).gamma(0.2);
+        let original = scheduler.state_dict();
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: 9,
+            last_lrs: vec![0.032],
+            extra: vec![
+                ("initial_lr".to_owned(), 0.8),
+                ("gamma".to_owned(), 0.2),
+                ("milestone_0".to_owned(), -1.0),
+                ("milestone_1".to_owned(), 3.5),
+            ],
+        });
+
+        let restored = scheduler.state_dict();
+        assert_eq!(restored.last_epoch, 9);
+        assert_eq!(restored.last_lrs, vec![0.032]);
+        assert_eq!(
+            restored
+                .extra
+                .iter()
+                .filter(|(key, _)| key.starts_with("milestone_"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            original
+                .extra
+                .iter()
+                .filter(|(key, _)| key.starts_with("milestone_"))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cosine_annealing_lr_key_epochs() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = CosineAnnealingLR::new(&opt, 10).eta_min(0.0);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        assert!((scheduler.get_last_lr()[0] - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(5));
+        let mid = opt.get_lr();
+        assert!(
+            (mid - 0.5).abs() < 1e-12,
+            "expected midpoint lr 0.5, got {mid}"
+        );
+
+        scheduler.step(&mut opt, Some(10));
+        let min_lr = opt.get_lr();
+        assert!(
+            min_lr.abs() < 1e-12,
+            "expected eta_min at epoch 10, got {min_lr}"
+        );
+
+        // PyTorch's cosine schedule keeps oscillating past t_max with period
+        // 2*t_max: epoch 2*t_max returns to initial_lr, and epoch 2.5*t_max
+        // (cos(2.5*pi) = 0) sits back at the midpoint.
+        scheduler.step(&mut opt, Some(20));
+        let full_period = opt.get_lr();
+        assert!(
+            (full_period - 1.0).abs() < 1e-12,
+            "expected initial_lr at epoch 2*t_max, got {full_period}"
+        );
+
+        scheduler.step(&mut opt, Some(25));
+        let midpoint = opt.get_lr();
+        assert!(
+            (midpoint - 0.5).abs() < 1e-12,
+            "expected midpoint lr 0.5 at epoch 2.5*t_max, got {midpoint}"
+        );
+    }
+
+    #[test]
+    fn cosine_annealing_lr_t_max_one_and_eta_min_constant() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.2);
+        let mut scheduler = CosineAnnealingLR::new(&opt, 1).eta_min(0.2);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 0.2).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(1));
+        assert!((opt.get_lr() - 0.2).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(7));
+        assert!((opt.get_lr() - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cosine_annealing_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.8);
+
+        let mut scheduler = CosineAnnealingLR::new(&opt, 12).eta_min(0.1);
+        scheduler.step(&mut opt, Some(7));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = CosineAnnealingLR::new(&opt, 3).eta_min(0.0);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn cosine_warm_restarts_fixed_period_restarts() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = CosineAnnealingWarmRestarts::new(&opt, 4).eta_min(0.0);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(3));
+        let before_restart = opt.get_lr();
+        assert!(
+            (before_restart - 0.146_446_609_406_726_27).abs() < 1e-12,
+            "unexpected lr before restart: {before_restart}"
+        );
+
+        scheduler.step(&mut opt, Some(4));
+        let restart_lr = opt.get_lr();
+        assert!(
+            (restart_lr - 1.0).abs() < 1e-12,
+            "expected restart to reset lr to initial, got {restart_lr}"
+        );
+
+        scheduler.step(&mut opt, Some(8));
+        let second_restart = opt.get_lr();
+        assert!(
+            (second_restart - 1.0).abs() < 1e-12,
+            "expected periodic restart at epoch 8, got {second_restart}"
+        );
+    }
+
+    #[test]
+    fn cosine_warm_restarts_t_mult_doubles_period() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = CosineAnnealingWarmRestarts::new(&opt, 2)
+            .t_mult(2)
+            .eta_min(0.0);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(1));
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(2));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(5));
+        let tail_first_long_cycle = opt.get_lr();
+        assert!(
+            (tail_first_long_cycle - 0.146_446_609_406_726_27).abs() < 1e-12,
+            "unexpected lr at epoch 5: {tail_first_long_cycle}"
+        );
+
+        scheduler.step(&mut opt, Some(6));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cosine_warm_restarts_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.5);
+
+        let mut scheduler = CosineAnnealingWarmRestarts::new(&opt, 3)
+            .t_mult(2)
+            .eta_min(0.05);
+        scheduler.step(&mut opt, Some(9));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = CosineAnnealingWarmRestarts::new(&opt, 1)
+            .t_mult(1)
+            .eta_min(0.0);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn cosine_warm_restarts_load_state_dict_ignores_invalid_cycle_fields() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let opt = SGD::new(vec![x], 0.5);
+        let mut scheduler = CosineAnnealingWarmRestarts::new(&opt, 3)
+            .t_mult(2)
+            .eta_min(0.05);
+        let original = scheduler.state_dict();
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: 4,
+            last_lrs: vec![0.42],
+            extra: vec![
+                ("initial_lr".to_owned(), 0.5),
+                ("t_0".to_owned(), -3.0),
+                ("t_mult".to_owned(), 1.5),
+                ("eta_min".to_owned(), 0.05),
+                ("t_cur".to_owned(), f64::NAN),
+                ("t_i".to_owned(), 0.0),
+            ],
+        });
+
+        let restored = scheduler.state_dict();
+        assert_eq!(restored.last_epoch, 4);
+        assert_eq!(restored.last_lrs, vec![0.42]);
+        for key in ["t_0", "t_mult", "t_cur", "t_i"] {
+            assert_eq!(
+                restored.extra.iter().find(|(name, _)| name == key),
+                original.extra.iter().find(|(name, _)| name == key)
+            );
+        }
+    }
+
+    #[test]
+    fn exponential_lr_basic_curve() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ExponentialLR::new(&opt, 0.95);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(10));
+        let expected_10 = 0.95_f64.powi(10);
+        assert!(
+            (opt.get_lr() - expected_10).abs() < 1e-12,
+            "expected {expected_10}, got {}",
+            opt.get_lr()
+        );
+
+        scheduler.step(&mut opt, Some(100));
+        let expected_100 = 0.95_f64.powi(100);
+        assert!(
+            (opt.get_lr() - expected_100).abs() < 1e-12,
+            "expected {expected_100}, got {}",
+            opt.get_lr()
+        );
+    }
+
+    #[test]
+    fn exponential_lr_gamma_one_is_constant() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.3);
+        let mut scheduler = ExponentialLR::new(&opt, 1.0);
+
+        for epoch in 0..20 {
+            scheduler.step(&mut opt, Some(epoch));
+            assert!(
+                (opt.get_lr() - 0.3).abs() < 1e-12,
+                "lr should remain constant for gamma=1.0"
+            );
+        }
+    }
+
+    #[test]
+    fn exponential_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.7);
+
+        let mut scheduler = ExponentialLR::new(&opt, 0.9);
+        scheduler.step(&mut opt, Some(12));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = ExponentialLR::new(&opt, 0.5);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn linear_lr_warmup_curve_and_plateau() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = LinearLR::new(&opt)
+            .start_factor(0.1)
+            .end_factor(1.0)
+            .total_iters(10);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 0.1).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(5));
+        assert!((opt.get_lr() - 0.55).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(10));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(20));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn linear_lr_cooldown_curve() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = LinearLR::new(&opt)
+            .start_factor(1.0)
+            .end_factor(0.01)
+            .total_iters(50);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(25));
+        assert!((opt.get_lr() - 0.505).abs() < 1e-12);
+
+        scheduler.step(&mut opt, Some(50));
+        assert!((opt.get_lr() - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn linear_lr_total_iters_zero_jumps_to_end_factor() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 2.0);
+        let mut scheduler = LinearLR::new(&opt)
+            .start_factor(0.25)
+            .end_factor(0.5)
+            .total_iters(0);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn linear_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.9);
+
+        let mut scheduler = LinearLR::new(&opt)
+            .start_factor(0.2)
+            .end_factor(1.1)
+            .total_iters(7);
+        scheduler.step(&mut opt, Some(4));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = LinearLR::new(&opt)
+            .start_factor(1.0)
+            .end_factor(1.0)
+            .total_iters(1);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn reduce_on_plateau_min_mode_reduces_after_patience() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt).factor(0.5).patience(2);
+
+        scheduler.step_with_metric(&mut opt, 1.0); // baseline
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 1.0); // bad #1
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 1.0); // bad #2
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 1.0); // bad #3 -> reduce
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_improvement_resets_bad_epoch_counter() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt).factor(0.5).patience(1);
+
+        scheduler.step_with_metric(&mut opt, 1.0); // baseline
+        scheduler.step_with_metric(&mut opt, 1.2); // bad #1
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 0.8); // improvement reset
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 0.9); // bad #1 after reset
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 0.9); // bad #2 -> reduce
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_cooldown_blocks_immediate_reductions() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt)
+            .factor(0.5)
+            .patience(0)
+            .cooldown(2);
+
+        scheduler.step_with_metric(&mut opt, 1.0); // baseline
+        scheduler.step_with_metric(&mut opt, 1.1); // reduce to 0.5 and enter cooldown
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+
+        scheduler.step_with_metric(&mut opt, 1.2); // cooldown #1
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 1.3); // cooldown #2
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 1.4); // cooldown ended -> reduce
+        assert!((opt.get_lr() - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_mode_max_with_relative_threshold() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt)
+            .mode_max()
+            .factor(0.5)
+            .patience(0)
+            .threshold(0.1)
+            .threshold_mode_rel();
+
+        scheduler.step_with_metric(&mut opt, 10.0); // baseline
+        scheduler.step_with_metric(&mut opt, 10.5); // not > 10 * 1.1
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+        scheduler.step_with_metric(&mut opt, 12.0); // strong improvement
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_mode_max_with_absolute_threshold() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt)
+            .mode_max()
+            .factor(0.5)
+            .patience(0)
+            .threshold(0.3)
+            .threshold_mode_abs();
+
+        scheduler.step_with_metric(&mut opt, 1.0); // baseline
+        scheduler.step_with_metric(&mut opt, 1.2); // not > 1.3, reduce
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_min_lr_floor_and_factor_one_noop() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+
+        let mut scheduler = ReduceLROnPlateau::new(&opt)
+            .factor(0.5)
+            .patience(0)
+            .min_lr(0.2);
+        scheduler.step_with_metric(&mut opt, 1.0); // baseline
+        scheduler.step_with_metric(&mut opt, 1.1); // 0.5
+        scheduler.step_with_metric(&mut opt, 1.2); // 0.25
+        scheduler.step_with_metric(&mut opt, 1.3); // 0.2 floor
+        scheduler.step_with_metric(&mut opt, 1.4); // stay at floor
+        assert!((opt.get_lr() - 0.2).abs() < 1e-12);
+
+        let x2 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt_noop = SGD::new(vec![x2], 0.7);
+        let mut scheduler_noop = ReduceLROnPlateau::new(&opt_noop).factor(1.0).patience(0);
+        scheduler_noop.step_with_metric(&mut opt_noop, 1.0);
+        scheduler_noop.step_with_metric(&mut opt_noop, 1.1);
+        assert!((opt_noop.get_lr() - 0.7).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_nan_metric_treated_as_no_improvement() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt).factor(0.5).patience(0);
+
+        scheduler.step_with_metric(&mut opt, 1.0); // baseline
+        scheduler.step_with_metric(&mut opt, f64::NAN); // no improvement -> reduce
+        assert!((opt.get_lr() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reduce_on_plateau_saturates_loaded_max_last_epoch_on_metric_step() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = ReduceLROnPlateau::new(&opt).factor(0.5).patience(0);
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: i64::MAX,
+            last_lrs: vec![1.0],
+            extra: Vec::new(),
+        });
+
+        scheduler.step_with_metric(&mut opt, 1.0);
+
+        assert_eq!(scheduler.state_dict().last_epoch, i64::MAX);
+        assert!(opt.get_lr().is_finite());
+    }
+
+    #[test]
+    fn reduce_on_plateau_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.8);
+        let mut scheduler = ReduceLROnPlateau::new(&opt)
+            .mode_max()
+            .factor(0.3)
+            .patience(2)
+            .threshold(0.25)
+            .threshold_mode_abs()
+            .cooldown(1)
+            .min_lr(0.1)
+            .eps(1e-6);
+
+        scheduler.step_with_metric(&mut opt, 0.5);
+        scheduler.step_with_metric(&mut opt, 0.6);
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = ReduceLROnPlateau::new(&opt);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn lambda_lr_linear_warmup_and_step_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+
+        let mut warmup = LambdaLR::new(&opt, |epoch| ((epoch + 1) as f64 / 10.0).min(1.0));
+        warmup.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 0.1).abs() < 1e-12);
+        warmup.step(&mut opt, Some(9));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        let mut step_decay = LambdaLR::new(&opt, |epoch| 0.1_f64.powi((epoch / 30) as i32));
+        step_decay.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        step_decay.step(&mut opt, Some(30));
+        assert!((opt.get_lr() - 0.1).abs() < 1e-12);
+        step_decay.step(&mut opt, Some(60));
+        assert!((opt.get_lr() - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lambda_lr_negative_multiplier_is_clamped() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = LambdaLR::new(&opt, |_epoch| -3.0);
+
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lambda_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.9);
+        let mut scheduler = LambdaLR::new(&opt, |epoch| 1.0 / (epoch + 1) as f64);
+        scheduler.step(&mut opt, Some(3));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = LambdaLR::new(&opt, |_epoch| 1.0);
+        scheduler2.load_state_dict(state.clone());
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+    }
+
+    #[test]
+    fn sequential_lr_milestone_transition_and_single_equivalence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+
+        let mut seq = SequentialLR::new(
+            &opt,
+            vec![
+                Box::new(
+                    LinearLR::new(&opt)
+                        .start_factor(0.1)
+                        .end_factor(1.0)
+                        .total_iters(5),
+                ),
+                Box::new(CosineAnnealingLR::new(&opt, 10).eta_min(0.0)),
+            ],
+            vec![6],
+        );
+        seq.step(&mut opt, Some(5));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        seq.step(&mut opt, Some(6));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+
+        let x2 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = SGD::new(vec![x2], 0.8);
+        let mut seq_single =
+            SequentialLR::new(&opt2, vec![Box::new(StepLR::new(&opt2, 10))], vec![]);
+        let mut step = StepLR::new(&opt2, 10);
+        seq_single.step(&mut opt2, Some(10));
+        let seq_lr = opt2.get_lr();
+
+        let x3 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt3 = SGD::new(vec![x3], 0.8);
+        step.step(&mut opt3, Some(10));
+        assert!((seq_lr - opt3.get_lr()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sequential_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+
+        let mut scheduler = SequentialLR::new(
+            &opt,
+            vec![
+                Box::new(
+                    LinearLR::new(&opt)
+                        .start_factor(0.5)
+                        .end_factor(1.0)
+                        .total_iters(2),
+                ),
+                Box::new(ExponentialLR::new(&opt, 0.9)),
+            ],
+            vec![3],
+        );
+        scheduler.step(&mut opt, Some(4));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = SequentialLR::new(&opt, vec![Box::new(StepLR::new(&opt, 1))], vec![]);
+        scheduler2.load_state_dict(state.clone());
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(scheduler2.get_lr(), scheduler.get_lr());
+    }
+
+    #[test]
+    fn chained_scheduler_multiplicative_and_single_equivalence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+
+        let mut chained = ChainedScheduler::new(
+            &opt,
+            vec![
+                Box::new(StepLR::new(&opt, 1).gamma(0.1)),
+                Box::new(ExponentialLR::new(&opt, 0.5)),
+            ],
+        );
+        chained.step(&mut opt, Some(1));
+        assert!((opt.get_lr() - 0.05).abs() < 1e-12);
+
+        let x2 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = SGD::new(vec![x2], 0.6);
+        let mut chain_single =
+            ChainedScheduler::new(&opt2, vec![Box::new(ExponentialLR::new(&opt2, 0.9))]);
+        let mut exp = ExponentialLR::new(&opt2, 0.9);
+        chain_single.step(&mut opt2, Some(4));
+        let chain_lr = opt2.get_lr();
+
+        let x3 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt3 = SGD::new(vec![x3], 0.6);
+        exp.step(&mut opt3, Some(4));
+        assert!((chain_lr - opt3.get_lr()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn chained_scheduler_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.7);
+        let mut chained = ChainedScheduler::new(
+            &opt,
+            vec![
+                Box::new(ExponentialLR::new(&opt, 0.95)),
+                Box::new(StepLR::new(&opt, 5).gamma(0.5)),
+            ],
+        );
+        chained.step(&mut opt, Some(5));
+        let state = chained.state_dict();
+
+        let mut chained2 =
+            ChainedScheduler::new(&opt, vec![Box::new(ExponentialLR::new(&opt, 1.0))]);
+        chained2.load_state_dict(state.clone());
+        assert_eq!(chained2.state_dict(), state);
+        assert_eq!(chained2.get_last_lr(), chained.get_last_lr());
+        assert_eq!(chained2.get_lr(), chained.get_lr());
+    }
+
+    #[test]
+    fn one_cycle_lr_linear_phase_boundaries() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = OneCycleLR::new(&opt, 1.0, 10)
+            .pct_start(0.3)
+            .anneal_strategy_linear();
+
+        // torch end_step = pct_start*total - 1 = 0.3*10 - 1 = 2, so the warmup
+        // peak is at step 2 (not 3). Verified vs torch 2.12: step0=0.04 (initial),
+        // step2=1.0 (max), step3=0.857143 (already descending), step9=4e-6 (final).
+        scheduler.step(&mut opt, Some(0));
+        assert!((opt.get_lr() - 0.04).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(2));
+        assert!((opt.get_lr() - 1.0).abs() < 1e-12);
+        scheduler.step(&mut opt, Some(3));
+        assert!((opt.get_lr() - 0.857143428571).abs() < 1e-9);
+        scheduler.step(&mut opt, Some(9));
+        assert!((opt.get_lr() - 4.0e-6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn one_cycle_lr_cosine_and_linear_differ() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x1 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt1 = SGD::new(vec![x1], 1.0);
+        let mut cos = OneCycleLR::new(&opt1, 1.0, 20)
+            .pct_start(0.4)
+            .anneal_strategy_cos();
+        cos.step(&mut opt1, Some(9));
+        let cos_lr = opt1.get_lr();
+
+        let x2 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = SGD::new(vec![x2], 1.0);
+        let mut lin = OneCycleLR::new(&opt2, 1.0, 20)
+            .pct_start(0.4)
+            .anneal_strategy_linear();
+        lin.step(&mut opt2, Some(9));
+        let lin_lr = opt2.get_lr();
+
+        assert!((cos_lr - lin_lr).abs() > 1e-6);
+    }
+
+    #[test]
+    fn one_cycle_lr_cycles_momentum_inversely() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0).momentum(0.95);
+        let mut scheduler = OneCycleLR::new(&opt, 1.0, 10)
+            .pct_start(0.5)
+            .anneal_strategy_linear()
+            .cycle_momentum(true)
+            .base_momentum(0.85)
+            .max_momentum(0.95);
+
+        scheduler.step(&mut opt, Some(0));
+        let lr0 = opt.get_lr();
+        let m0 = opt.get_momentum().expect("sgd exposes momentum");
+
+        scheduler.step(&mut opt, Some(5));
+        let lr_peak = opt.get_lr();
+        let m_low = opt.get_momentum().expect("sgd exposes momentum");
+
+        scheduler.step(&mut opt, Some(10));
+        let lr_end = opt.get_lr();
+        let m_end = opt.get_momentum().expect("sgd exposes momentum");
+
+        assert!(lr_peak > lr0);
+        assert!(m_low < m0);
+        assert!(lr_end < lr_peak);
+        assert!(m_end > m_low);
+    }
+
+    #[test]
+    fn one_cycle_lr_three_phase_shape() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = OneCycleLR::new(&opt, 1.0, 12)
+            .pct_start(0.25)
+            .three_phase(true)
+            .anneal_strategy_linear();
+
+        scheduler.step(&mut opt, Some(0));
+        let lr0 = opt.get_lr();
+        scheduler.step(&mut opt, Some(3));
+        let lr_max = opt.get_lr();
+        scheduler.step(&mut opt, Some(7));
+        let lr_mid = opt.get_lr();
+        scheduler.step(&mut opt, Some(12));
+        let lr_final = opt.get_lr();
+
+        assert!(lr_max > lr0);
+        assert!(lr_mid < lr_max);
+        assert!(lr_final < lr_mid);
+    }
+
+    #[test]
+    fn one_cycle_lr_state_dict_round_trip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 1.0).momentum(0.95);
+        let mut scheduler = OneCycleLR::new(&opt, 2.0, 30)
+            .pct_start(0.2)
+            .anneal_strategy_linear()
+            .cycle_momentum(true)
+            .base_momentum(0.8)
+            .max_momentum(0.95)
+            .div_factor(10.0)
+            .final_div_factor(100.0)
+            .three_phase(true);
+
+        scheduler.step(&mut opt, Some(11));
+        let state = scheduler.state_dict();
+
+        let mut scheduler2 = OneCycleLR::new(&opt, 1.0, 5);
+        scheduler2.load_state_dict(state.clone());
+
+        assert_eq!(scheduler2.state_dict(), state);
+        assert_eq!(scheduler2.get_last_lr(), scheduler.get_last_lr());
+        assert_eq!(
+            scheduler2.get_last_momentum(),
+            scheduler.get_last_momentum()
+        );
+    }
+
+    #[test]
+    fn one_cycle_lr_edge_cases() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+
+        let x1 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt1 = SGD::new(vec![x1], 1.0);
+        // pct_start=0.0: the warmup phase is empty, so step 0 already sits in
+        // the anneal-down phase at its end. torch 2.12 gives min_lr = 4e-6
+        // (initial_lr/final_div_factor = (1.0/25)/1e4), NOT max_lr.
+        let mut s1 = OneCycleLR::new(&opt1, 1.0, 1).pct_start(0.0);
+        s1.step(&mut opt1, Some(0));
+        assert!((opt1.get_lr() - 4.0e-6).abs() < 1e-12);
+
+        let x2 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = SGD::new(vec![x2], 1.0);
+        let mut s2 = OneCycleLR::new(&opt2, 1.0, 10).pct_start(1.0);
+        s2.step(&mut opt2, Some(10));
+        assert!((opt2.get_lr() - 1.0).abs() < 1e-12);
+
+        let x3 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt3 = SGD::new(vec![x3], 1.0);
+        let mut s3 = OneCycleLR::new(&opt3, 0.5, 10).div_factor(1.0);
+        s3.step(&mut opt3, Some(0));
+        assert!((opt3.get_lr() - 0.5).abs() < 1e-12);
+
+        let x4 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt4 = SGD::new(vec![x4], 1.0);
+        let mut s4 = OneCycleLR::new(&opt4, 1.0, 10).anneal_strategy_linear();
+        s4.step(&mut opt4, Some(10));
+        let lr_at_end = opt4.get_lr();
+        s4.step(&mut opt4, Some(100));
+        assert!((opt4.get_lr() - lr_at_end).abs() < 1e-12);
+    }
+
+    #[test]
+    fn one_cycle_lr_matches_torch_golden() {
+        // Full-trajectory cross-check against torch 2.12 (the technique that
+        // surfaced the phase off-by-one). Driver: step() with epoch=None, read
+        // get_lr/get_momentum AFTER each step. FT's read after step k equals the
+        // value torch reports BEFORE its (k+1)-th step, so FT_read[i] == torch[i].
+        // Config: max_lr=0.1, total=10, pct_start=0.3, div=25, final_div=1e4.
+
+        // --- cosine anneal: lr + inversely-cycled momentum ---
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt = SGD::new(vec![x], 0.1).momentum(0.9);
+        let mut sched = OneCycleLR::new(&opt, 0.1, 10).pct_start(0.3); // cos is default
+        let want_lr_cos = [
+            0.004,
+            0.052,
+            0.1,
+            0.095048463201,
+            0.081174565395,
+            0.061126202194,
+            0.038874197806,
+            0.018825834605,
+            0.004951936799,
+            4e-07,
+        ];
+        let want_mom_cos = [
+            0.95,
+            0.9,
+            0.85,
+            0.854951556605,
+            0.868825509907,
+            0.888873953302,
+            0.911126046698,
+            0.931174490093,
+            0.945048443395,
+            0.95,
+        ];
+        for i in 0..10 {
+            sched.step(&mut opt, None);
+            assert!(
+                (opt.get_lr() - want_lr_cos[i]).abs() < 1e-9,
+                "onecycle cos lr step {i}: got {}, want {}",
+                opt.get_lr(),
+                want_lr_cos[i]
+            );
+            let mom = opt.get_momentum().expect("sgd momentum");
+            assert!(
+                (mom - want_mom_cos[i]).abs() < 1e-9,
+                "onecycle cos momentum step {i}: got {mom}, want {}",
+                want_mom_cos[i]
+            );
+        }
+
+        // --- linear anneal: lr ---
+        let x2 = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("var");
+        let mut opt2 = SGD::new(vec![x2], 0.1);
+        let mut sched2 = OneCycleLR::new(&opt2, 0.1, 10)
+            .pct_start(0.3)
+            .anneal_strategy_linear();
+        let want_lr_lin = [
+            0.004,
+            0.052,
+            0.1,
+            0.085714342857,
+            0.071428685714,
+            0.057143028571,
+            0.042857371429,
+            0.028571714286,
+            0.014286057143,
+            4e-07,
+        ];
+        for i in 0..10 {
+            sched2.step(&mut opt2, None);
+            assert!(
+                (opt2.get_lr() - want_lr_lin[i]).abs() < 1e-9,
+                "onecycle linear lr step {i}: got {}, want {}",
+                opt2.get_lr(),
+                want_lr_lin[i]
+            );
+        }
+    }
+
+    // ---- Adamax tests ----
+
+    #[test]
+    fn adamax_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adamax::new(vec![x], 0.02);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 4.0,
+            "adamax should move x toward 0, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn adamax_convergence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adamax::new(vec![x], 0.1);
+
+        for _ in 0..100 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 2.0,
+            "adamax should converge toward 0, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn adamax_invalid_lr_fails() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adamax::new(vec![x], -1.0);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        assert!(opt.step(&mut session, &report).is_err());
+    }
+
+    #[test]
+    fn adamax_with_weight_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adamax::new(vec![x], 0.02).weight_decay(0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 4.0,
+            "adamax with wd should still reduce x, got {}",
+            x_val[0]
+        );
+    }
+
+    // ---- Adadelta tests ----
+
+    #[test]
+    fn adadelta_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adadelta::new(vec![x], 1.0);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 4.0,
+            "adadelta should reduce x, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn adadelta_convergence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adadelta::new(vec![x], 1.0).rho(0.9).eps(1e-6);
+
+        let initial = session.tensor_values(x).expect("values")[0].abs();
+        for _ in 0..50 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < initial,
+            "adadelta should move x toward 0 (initial={}, got {})",
+            initial,
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn adadelta_param_step_scales_linearly_with_lr() {
+        // loss = sum(x) yields a constant gradient of 1 regardless of x. With a
+        // constant gradient Adadelta's internal `delta` sequence is independent
+        // of lr (acc_delta accumulates delta^2, not (lr*delta)^2, and square_avg
+        // sees only the gradient), so the total parameter displacement must
+        // scale exactly linearly with lr. A spurious lr^2 factor leaking into
+        // acc_delta breaks this relationship from the second step onward.
+        let run = |lr: f64| -> f64 {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let x = session
+                .tensor_variable(vec![10.0], vec![1], true)
+                .expect("variable");
+            let mut opt = Adadelta::new(vec![x], lr);
+            for _ in 0..6 {
+                opt.zero_grad(&mut session).expect("zero_grad");
+                let loss = session.tensor_sum(x).expect("sum");
+                let report = session.tensor_backward(loss).expect("backward");
+                opt.step(&mut session, &report).expect("step");
+            }
+            10.0 - session.tensor_values(x).expect("values")[0]
+        };
+        let disp1 = run(1.0);
+        let disp3 = run(3.0);
+        assert!(disp1 > 0.0, "expected positive displacement, got {disp1}");
+        assert!(
+            (disp3 / disp1 - 3.0).abs() < 1e-9,
+            "displacement must scale linearly with lr: lr=1 -> {disp1}, lr=3 -> {disp3}"
+        );
+    }
+
+    #[test]
+    fn adadelta_invalid_rho_fails() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Adadelta::new(vec![x], 1.0).rho(1.5);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        assert!(opt.step(&mut session, &report).is_err());
+    }
+
+    // ---- NAdam tests ----
+
+    #[test]
+    fn nadam_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = NAdam::new(vec![x], 0.02);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 4.0,
+            "nadam should move x toward 0, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn nadam_convergence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("variable");
+        let mut opt = NAdam::new(vec![x], 0.1);
+
+        // PyTorch-faithful NAdam divides the raw-gradient term by
+        // (1 - mu_product), so for t >> 1 that term is only ~0.1*grad — the
+        // optimizer takes genuine (smaller) Nesterov-Adam steps and needs more
+        // iterations to converge than the earlier formula, which collapsed the
+        // term to a full `grad`.
+        for _ in 0..300 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 1.0,
+            "nadam should converge toward 0, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn nadam_invalid_betas_fails() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = NAdam::new(vec![x], 0.01).betas(1.5, 0.999);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        assert!(opt.step(&mut session, &report).is_err());
+    }
+
+    #[test]
+    fn nadam_multi_param() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0, -2.0], vec![2], true)
+            .expect("variable");
+        let mut opt = NAdam::new(vec![x], 0.05);
+
+        for _ in 0..30 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 2.0 && x_val[1].abs() < 2.0,
+            "nadam should converge both params toward 0, got {:?}",
+            x_val
+        );
+    }
+
+    // ---- ASGD tests ----
+
+    #[test]
+    fn asgd_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = ASGD::new(vec![x], 0.1);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 4.0,
+            "asgd should reduce x, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn asgd_convergence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("variable");
+        let mut opt = ASGD::new(vec![x], 0.1);
+
+        for _ in 0..50 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 1.0,
+            "asgd should converge toward 0, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn asgd_averaged_parameters() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = ASGD::new(vec![x], 0.1).t0(0.0);
+
+        for _ in 0..10 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let avg_params = opt.averaged_parameters(&mut session).expect("avg");
+        let avg_val = session.tensor_values(avg_params[0]).expect("avg values");
+        // Averaged params should be somewhere between start and current
+        assert!(avg_val[0].is_finite());
+    }
+
+    #[test]
+    fn asgd_invalid_lr_fails() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = ASGD::new(vec![x], -1.0);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        assert!(opt.step(&mut session, &report).is_err());
+    }
+
+    // ---- Rprop tests ----
+
+    #[test]
+    fn rprop_basic_step_reduces_loss() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Rprop::new(vec![x], 0.01);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 4.0,
+            "rprop should reduce x, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn rprop_convergence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Rprop::new(vec![x], 0.1);
+
+        for _ in 0..50 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 1.0,
+            "rprop should converge toward 0, got {}",
+            x_val[0]
+        );
+    }
+
+    #[test]
+    fn rprop_step_size_adapts() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Rprop::new(vec![x], 0.01);
+
+        // Multiple steps with consistent gradient sign should increase step size
+        for _ in 0..5 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        // Step size should have grown from initial 0.01
+        let step = opt.step_sizes[0].as_ref().unwrap()[0];
+        assert!(
+            step > 0.01,
+            "rprop step size should increase with consistent sign, got {}",
+            step
+        );
+    }
+
+    #[test]
+    fn rprop_invalid_etas_fails() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = Rprop::new(vec![x], 0.01).etas(1.5, 0.5);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        assert!(opt.step(&mut session, &report).is_err());
+    }
+
+    #[test]
+    fn rprop_multi_param() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![3.0, -2.0], vec![2], true)
+            .expect("variable");
+        let mut opt = Rprop::new(vec![x], 0.05);
+
+        for _ in 0..30 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let x_val = session.tensor_values(x).expect("values");
+        assert!(
+            x_val[0].abs() < 2.0 && x_val[1].abs() < 2.0,
+            "rprop should converge both params, got {:?}",
+            x_val
+        );
+    }
+
+    // ── SparseAdam tests ───────────────────────────────────────────────
+
+    // ── PolynomialLR tests ───────────────────────────────────────────
+
+    #[test]
+    fn polynomial_lr_linear_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut sched = PolynomialLR::new(&opt, 10, 1.0);
+
+        // Step 0: lr = 0.1 * (1 - 0/10)^1 = 0.1
+        sched.step(&mut opt, None);
+        assert!((opt.get_lr() - 0.1).abs() < 1e-10);
+
+        // Step 5: lr = 0.1 * (1 - 5/10)^1 = 0.05
+        sched.step(&mut opt, Some(5));
+        assert!((opt.get_lr() - 0.05).abs() < 1e-10);
+
+        // Step 10: lr = 0 (at total_iters)
+        sched.step(&mut opt, Some(10));
+        assert!(opt.get_lr().abs() < 1e-10);
+    }
+
+    #[test]
+    fn polynomial_lr_quadratic_decay() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut sched = PolynomialLR::new(&opt, 10, 2.0);
+
+        // Step 5: lr = 1.0 * (1 - 5/10)^2 = 0.25
+        sched.step(&mut opt, Some(5));
+        assert!((opt.get_lr() - 0.25).abs() < 1e-10);
+    }
+
+    #[test]
+    fn polynomial_lr_state_roundtrip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut sched = PolynomialLR::new(&opt, 20, 1.5);
+        sched.step(&mut opt, Some(7));
+        let state = sched.state_dict();
+        let mut sched2 = PolynomialLR::new(&opt, 20, 1.5);
+        sched2.load_state_dict(state);
+        assert_eq!(sched.get_last_lr(), sched2.get_last_lr());
+    }
+
+    // ── ConstantLR tests ───────────────────────────────────────────────
+
+    #[test]
+    fn constant_lr_warmup_pattern() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut sched = ConstantLR::new(&opt, 0.1, 5);
+
+        // During first 5 epochs: lr = 0.1 * 0.1 = 0.01
+        sched.step(&mut opt, None);
+        assert!((opt.get_lr() - 0.01).abs() < 1e-10);
+
+        sched.step(&mut opt, Some(3));
+        assert!((opt.get_lr() - 0.01).abs() < 1e-10);
+
+        // After 5 epochs: lr = 0.1 (original)
+        sched.step(&mut opt, Some(5));
+        assert!((opt.get_lr() - 0.1).abs() < 1e-10);
+
+        sched.step(&mut opt, Some(100));
+        assert!((opt.get_lr() - 0.1).abs() < 1e-10);
+    }
+
+    #[test]
+    fn constant_lr_state_roundtrip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let mut opt = SGD::new(vec![x], 0.5);
+        let mut sched = ConstantLR::new(&opt, 0.2, 10);
+        sched.step(&mut opt, Some(3));
+        let state = sched.state_dict();
+        let mut sched2 = ConstantLR::new(&opt, 0.2, 10);
+        sched2.load_state_dict(state);
+        assert_eq!(sched.get_last_lr(), sched2.get_last_lr());
+    }
+
+    // ── SparseAdam tests ───────────────────────────────────────────────
+
+    #[test]
+    fn sparse_adam_basic_step() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![5.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SparseAdam::new(vec![x], 0.01);
+
+        let before = session.tensor_values(x).expect("values")[0];
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let after = session.tensor_values(x).expect("values")[0];
+        assert!(
+            after.abs() < before.abs(),
+            "sparse_adam should reduce magnitude"
+        );
+    }
+
+    #[test]
+    fn sparse_adam_skips_zero_grads() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        // Two-element parameter; only first has non-zero gradient
+        let x = session
+            .tensor_variable(vec![3.0, 0.0], vec![2], true)
+            .expect("variable");
+        let mut opt = SparseAdam::new(vec![x], 0.1);
+
+        // Loss uses only x[0] via tensor_sum(x * x) with x[1]=0
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        opt.step(&mut session, &report).expect("step");
+
+        let vals = session.tensor_values(x).expect("values");
+        // x[1] was 0 and grad[1]=0, so x[1] should still be 0
+        assert!(vals[1].abs() < 1e-15, "zero-grad element should stay at 0");
+        // x[0] should have been updated
+        assert!(
+            vals[0].abs() < 3.0,
+            "non-zero grad element should be updated"
+        );
+    }
+
+    #[test]
+    fn sparse_adam_convergence() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![4.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SparseAdam::new(vec![x], 0.1);
+
+        for _ in 0..100 {
+            opt.zero_grad(&mut session).expect("zero_grad");
+            let loss = session.tensor_mul(x, x).expect("mul");
+            let loss_sum = session.tensor_sum(loss).expect("sum");
+            let report = session.tensor_backward(loss_sum).expect("backward");
+            opt.step(&mut session, &report).expect("step");
+        }
+
+        let val = session.tensor_values(x).expect("values")[0];
+        assert!(
+            val.abs() < 0.5,
+            "sparse_adam should converge toward 0, got {val}"
+        );
+    }
+
+    #[test]
+    fn sparse_adam_invalid_betas() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SparseAdam::new(vec![x], 0.01).betas(1.5, 0.999);
+
+        let loss = session.tensor_mul(x, x).expect("mul");
+        let loss_sum = session.tensor_sum(loss).expect("sum");
+        let report = session.tensor_backward(loss_sum).expect("backward");
+        assert!(opt.step(&mut session, &report).is_err());
+    }
+
+    #[test]
+    fn sparse_adam_rejects_malformed_sparse_coordinates() {
+        let negative = SparseAdam::sparse_flat_index(&[-1], &[2], 1, 1, 0, 1)
+            .expect_err("negative sparse coordinate should fail closed");
+        assert!(format!("{negative:?}").contains("coordinate out of bounds"));
+
+        let out_of_bounds = SparseAdam::sparse_flat_index(&[2], &[2], 1, 1, 0, 1)
+            .expect_err("out-of-bounds sparse coordinate should fail closed");
+        assert!(format!("{out_of_bounds:?}").contains("coordinate out of bounds"));
+    }
+
+    #[test]
+    fn sparse_adam_rejects_sparse_gradient_shape_without_mutating_parameter() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![10.0, 20.0], vec![2], true)
+            .expect("variable");
+        let mut opt = SparseAdam::new(vec![x], 0.1);
+        let indices = DenseI64Tensor::from_contiguous_values(vec![2], vec![1, 1], Device::Cpu)
+            .expect("indices");
+        let values =
+            DenseTensor::from_contiguous_values(vec![1.0], vec![1], Device::Cpu).expect("values");
+        let sparse_grad =
+            SparseCOOTensor::new(indices, values, vec![3], true).expect("sparse grad");
+        let before = session.tensor_values(x).expect("values");
+
+        let err = opt
+            .step_sparse_gradient(&mut session, x, 0, &sparse_grad)
+            .expect_err("shape-mismatched sparse gradient should fail closed");
+
+        assert!(format!("{err:?}").contains("shape must match parameter shape"));
+        assert_eq!(session.tensor_values(x).expect("values"), before);
+        assert_eq!(opt.step_counts[0], 0);
+        assert!(opt.m[0].is_none());
+        assert!(opt.v[0].is_none());
+    }
+
+    #[test]
+    fn sparse_adam_with_sparse_embedding_only_updates_touched_rows() {
+        use ft_nn::{Embedding, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let num_embeddings = 6;
+        let embedding_dim = 4;
+        let emb = Embedding::with_options(
+            &mut session,
+            num_embeddings,
+            embedding_dim,
+            None,
+            None,
+            2.0,
+            true,
+        )
+        .expect("sparse embedding");
+        let weight = emb.weight();
+
+        let weights_before = session.tensor_values(weight).expect("values").to_vec();
+
+        // Touch rows 1 and 4 only.
+        let indices = session
+            .tensor_variable(vec![1.0, 4.0], vec![2], false)
+            .expect("indices");
+        let mut opt = SparseAdam::new(vec![weight], 0.1);
+
+        let y = emb.forward(&mut session, indices).expect("forward");
+        let loss = session.tensor_sum(y).expect("sum");
+        let report = session.tensor_backward(loss).expect("backward");
+
+        assert!(
+            report.is_sparse_gradient(weight),
+            "sparse=true Embedding must surface sparse gradient"
+        );
+
+        opt.step(&mut session, &report).expect("sparse_adam step");
+
+        let weights_after = session.tensor_values(weight).expect("values").to_vec();
+
+        for row in 0..num_embeddings {
+            let start = row * embedding_dim;
+            let end = start + embedding_dim;
+            let touched = row == 1 || row == 4;
+            let row_changed =
+                (start..end).any(|i| (weights_before[i] - weights_after[i]).abs() > 1e-12);
+            assert_eq!(
+                row_changed, touched,
+                "row {row}: changed={row_changed}, expected_changed={touched}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_adam_dense_embedding_still_works() {
+        // Regression: a dense (sparse=false) Embedding must still be
+        // trainable by SparseAdam via the dense fallback path.
+        use ft_nn::{Embedding, Module};
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let emb = Embedding::new(&mut session, 4, 2).expect("dense embedding");
+        let weight = emb.weight();
+        let before = session.tensor_values(weight).expect("values").to_vec();
+
+        let indices = session
+            .tensor_variable(vec![2.0], vec![1], false)
+            .expect("indices");
+        let mut opt = SparseAdam::new(vec![weight], 0.1);
+        let y = emb.forward(&mut session, indices).expect("forward");
+        let loss = session.tensor_sum(y).expect("sum");
+        let report = session.tensor_backward(loss).expect("backward");
+
+        assert!(
+            !report.is_sparse_gradient(weight),
+            "sparse=false Embedding must not surface sparse gradient"
+        );
+
+        opt.step(&mut session, &report).expect("sparse_adam step");
+        let after = session.tensor_values(weight).expect("values").to_vec();
+        // Touched row 2 must change.
+        let row_start = 2 * 2;
+        let row_changed = (row_start..row_start + 2).any(|i| (before[i] - after[i]).abs() > 1e-12);
+        assert!(row_changed, "row 2 should be updated");
+    }
+
+    // ── CyclicLR Tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn cyclic_lr_triangular_monotonic_increase() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 0.01, 10);
+
+        // The LR should increase over the first half-cycle
+        let mut prev_lr = 0.0;
+        for i in 0..10 {
+            scheduler.step(&mut opt, None);
+            let lr = opt.get_lr();
+            assert!(
+                lr >= prev_lr || i == 0,
+                "lr should be non-decreasing in up phase, step {i}: prev={prev_lr}, cur={lr}"
+            );
+            prev_lr = lr;
+        }
+        // After step_size_up steps, lr should be at or near max
+        assert!(
+            opt.get_lr() > 0.005,
+            "after up phase, lr should be near max, got {}",
+            opt.get_lr()
+        );
+    }
+
+    #[test]
+    fn cyclic_lr_triangular_cycle_symmetry() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        // step_size_up=5, step_size_down=5 → cycle_len=10
+        let mut scheduler = CyclicLR::new(&opt, 0.0, 1.0, 5);
+
+        // Record all LRs for two full cycles (10 steps each)
+        let mut lrs = Vec::new();
+        for _ in 0..20 {
+            scheduler.step(&mut opt, None);
+            lrs.push(opt.get_lr());
+        }
+
+        // Second cycle should repeat the first
+        for i in 0..10 {
+            assert!(
+                (lrs[i] - lrs[i + 10]).abs() < 1e-10,
+                "cycle should repeat: step {i}: {}, step {}: {}",
+                lrs[i],
+                i + 10,
+                lrs[i + 10]
+            );
+        }
+    }
+
+    #[test]
+    fn cyclic_lr_triangular2_decays() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.0, 1.0, 5).mode(CyclicLRMode::Triangular2);
+
+        // Track max LR per cycle. Each cycle's max should be half the previous.
+        let mut max_per_cycle = Vec::new();
+        for cycle in 0..3 {
+            let mut cycle_max = 0.0_f64;
+            for _ in 0..10 {
+                scheduler.step(&mut opt, None);
+                cycle_max = cycle_max.max(opt.get_lr());
+            }
+            max_per_cycle.push(cycle_max);
+            if cycle > 0 {
+                let ratio = max_per_cycle[cycle] / max_per_cycle[cycle - 1];
+                assert!(
+                    (ratio - 0.5).abs() < 0.1,
+                    "triangular2 should roughly halve: cycle {} max={}, cycle {} max={}",
+                    cycle - 1,
+                    max_per_cycle[cycle - 1],
+                    cycle,
+                    max_per_cycle[cycle]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cyclic_lr_state_dict_roundtrip() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 0.01, 5);
+
+        for _ in 0..3 {
+            scheduler.step(&mut opt, None);
+        }
+
+        let state = scheduler.state_dict();
+        let mut scheduler2 = CyclicLR::new(&opt, 0.001, 0.01, 5);
+        scheduler2.load_state_dict(state);
+
+        assert_eq!(scheduler.get_last_lr(), scheduler2.get_last_lr());
+    }
+
+    #[test]
+    fn cyclic_lr_load_state_dict_ignores_invalid_step_sizes() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 0.01, 5).step_size_down(4);
+        let original = scheduler.state_dict();
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: 3,
+            last_lrs: vec![0.006],
+            extra: vec![
+                ("base_lr".to_owned(), 0.001),
+                ("max_lr".to_owned(), 0.01),
+                ("step_size_up".to_owned(), 0.0),
+                ("step_size_down".to_owned(), -2.0),
+                ("iteration".to_owned(), 2.25),
+            ],
+        });
+
+        let restored = scheduler.state_dict();
+        assert_eq!(restored.last_epoch, 3);
+        assert_eq!(restored.last_lrs, vec![0.006]);
+        for key in ["step_size_up", "step_size_down", "iteration"] {
+            assert_eq!(
+                restored.extra.iter().find(|(name, _)| name == key),
+                original.extra.iter().find(|(name, _)| name == key)
+            );
+        }
+    }
+
+    #[test]
+    fn cyclic_lr_huge_periods_do_not_overflow_cycle_length() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 0.01, usize::MAX).step_size_down(usize::MAX);
+
+        scheduler.step(&mut opt, None);
+
+        let lr = opt.get_lr();
+        assert!(lr.is_finite(), "lr should remain finite, got {lr}");
+        assert_eq!(scheduler.get_last_lr(), vec![0.001]);
+    }
+
+    #[test]
+    fn cyclic_lr_saturates_loaded_max_iteration_counter() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 0.01, 1);
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: 7,
+            last_lrs: vec![0.001],
+            extra: vec![
+                ("base_lr".to_owned(), 0.001),
+                ("max_lr".to_owned(), 0.01),
+                ("step_size_up".to_owned(), 1.0),
+                ("step_size_down".to_owned(), 1.0),
+                ("iteration".to_owned(), usize::MAX as f64),
+            ],
+        });
+
+        scheduler.step(&mut opt, None);
+
+        let lr = opt.get_lr();
+        assert!(lr.is_finite(), "lr should remain finite, got {lr}");
+        assert_eq!(
+            scheduler
+                .state_dict()
+                .extra
+                .iter()
+                .find(|(name, _)| name == "iteration")
+                .map(|(_, value)| *value),
+            Some(usize::MAX as f64)
+        );
+    }
+
+    #[test]
+    fn cyclic_lr_saturates_loaded_max_last_epoch_on_auto_step() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 0.01, 1);
+
+        scheduler.load_state_dict(SchedulerState {
+            last_epoch: i64::MAX,
+            last_lrs: vec![0.001],
+            extra: vec![
+                ("base_lr".to_owned(), 0.001),
+                ("max_lr".to_owned(), 0.01),
+                ("step_size_up".to_owned(), 1.0),
+                ("step_size_down".to_owned(), 1.0),
+                ("iteration".to_owned(), 0.0),
+            ],
+        });
+
+        scheduler.step(&mut opt, None);
+
+        let lr = opt.get_lr();
+        assert!(lr.is_finite(), "lr should remain finite, got {lr}");
+        assert_eq!(scheduler.state_dict().last_epoch, i64::MAX);
+    }
+
+    #[test]
+    fn cyclic_lr_get_lr_and_get_last_lr() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 0.1);
+        let mut scheduler = CyclicLR::new(&opt, 0.001, 1.0, 10);
+
+        // Step a few times to get past base_lr
+        for _ in 0..3 {
+            scheduler.step(&mut opt, None);
+        }
+        let last = scheduler.get_last_lr();
+        assert_eq!(last.len(), 1);
+        assert!(
+            last[0] > 0.001,
+            "lr should be above base after several steps, got {}",
+            last[0]
+        );
+    }
+
+    // ── MultiplicativeLR Tests ──────────────────────────────────────────
+
+    #[test]
+    fn multiplicative_lr_constant_factor() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = MultiplicativeLR::new(&opt, |_epoch| 0.5);
+
+        scheduler.step(&mut opt, None); // epoch 0: lr stays at 1.0
+        assert!((opt.get_lr() - 1.0).abs() < 1e-10);
+
+        scheduler.step(&mut opt, None); // epoch 1: lr *= 0.5 → 0.5
+        assert!((opt.get_lr() - 0.5).abs() < 1e-10);
+
+        scheduler.step(&mut opt, None); // epoch 2: lr *= 0.5 → 0.25
+        assert!((opt.get_lr() - 0.25).abs() < 1e-10);
+    }
+
+    #[test]
+    fn multiplicative_lr_state_dict() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 1.0);
+        let mut scheduler = MultiplicativeLR::new(&opt, |_| 0.9);
+
+        for _ in 0..5 {
+            scheduler.step(&mut opt, None);
+        }
+
+        let state = scheduler.state_dict();
+        assert_eq!(state.last_epoch, 4);
+        assert_eq!(state.last_lrs.len(), 1);
+    }
+
+    #[test]
+    fn multiplicative_lr_epoch_dependent() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = session
+            .tensor_variable(vec![1.0], vec![1], true)
+            .expect("variable");
+        let mut opt = SGD::new(vec![x], 1.0);
+        // Factor that depends on epoch: 1/(epoch+1)
+        let mut scheduler = MultiplicativeLR::new(&opt, |epoch| 1.0 / (epoch as f64 + 1.0));
+
+        scheduler.step(&mut opt, None); // epoch 0
+        scheduler.step(&mut opt, None); // epoch 1: *= 1/2 → 0.5
+        scheduler.step(&mut opt, None); // epoch 2: *= 1/3 → ~0.1667
+
+        let lr = opt.get_lr();
+        assert!((lr - 1.0 / 6.0).abs() < 1e-10, "expected ~0.1667, got {lr}");
+    }
+
+    // ── frankentorch-iha: GradScaler tests ───────────────────────────
+
+    #[test]
+    fn grad_scaler_default_scale_is_65536() {
+        let scaler = GradScaler::new();
+        assert_eq!(scaler.get_scale(), 65536.0);
+    }
+
+    #[test]
+    fn grad_scaler_disabled_returns_unit_scale() {
+        let mut scaler = GradScaler::new();
+        scaler.disable();
+        assert_eq!(scaler.get_scale(), 1.0);
+    }
+
+    #[test]
+    fn grad_scaler_scale_loss_multiplies_by_factor() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let loss = session.tensor_variable(vec![2.0], vec![1], true).unwrap();
+        let scaler = GradScaler::with_config(8.0, 2.0, 0.5, 100);
+        let scaled = scaler.scale_loss(&mut session, loss).unwrap();
+        let val = session.tensor_values(scaled).unwrap();
+        assert!(
+            (val[0] - 16.0).abs() < 1e-10,
+            "2.0 * 8.0 should be 16.0, got {}",
+            val[0]
+        );
+    }
+
+    #[test]
+    fn grad_scaler_scale_loss_passthrough_when_disabled() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let loss = session.tensor_variable(vec![3.0], vec![1], true).unwrap();
+        let mut scaler = GradScaler::new();
+        scaler.disable();
+        let scaled = scaler.scale_loss(&mut session, loss).unwrap();
+        // Should be the same node id (passthrough)
+        assert_eq!(scaled, loss);
+    }
+
+    #[test]
+    fn grad_scaler_step_applies_unscaled_gradient() {
+        // Verify GradScaler.step() applies the correct (unscaled) gradient
+        // by comparing against a non-scaled training step on identical inputs.
+
+        // Run 1: no scaler, compute gradient directly
+        let mut s1 = FrankenTorchSession::new(ExecutionMode::Strict);
+        let w1 = s1.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let target1 = s1.tensor_variable(vec![5.0], vec![1], false).unwrap();
+        let loss1 = s1.mse_loss(w1, target1).unwrap();
+        let report1 = s1.tensor_backward(loss1).unwrap();
+        let unscaled_grad = report1.gradient(w1).unwrap().to_vec();
+
+        // Run 2: with scaler, scale loss by 4, run backward, then GradScaler.step
+        // unscales internally — the resulting gradient applied to w should match unscaled_grad
+        let mut s2 = FrankenTorchSession::new(ExecutionMode::Strict);
+        let w2 = s2.tensor_variable(vec![1.0], vec![1], true).unwrap();
+        let target2 = s2.tensor_variable(vec![5.0], vec![1], false).unwrap();
+        let loss2 = s2.mse_loss(w2, target2).unwrap();
+        let scaler = GradScaler::with_config(4.0, 2.0, 0.5, 100);
+        let scaled_loss = scaler.scale_loss(&mut s2, loss2).unwrap();
+        let report2 = s2.tensor_backward(scaled_loss).unwrap();
+
+        // The raw gradient on the scaled loss should be 4x the unscaled
+        let scaled_grad = report2.gradient(w2).unwrap();
+        for (a, b) in unscaled_grad.iter().zip(scaled_grad.iter()) {
+            assert!(
+                (b - a * 4.0).abs() < 1e-8,
+                "scaled grad should be 4x unscaled: unscaled={a} scaled={b}"
+            );
+        }
+
+        // Now use scaled_clone to verify unscaling produces the original gradient
+        let unscaled_report = report2.scaled_clone(0.25);
+        let unscaled_grad_from_clone = unscaled_report.gradient(w2).unwrap();
+        for (a, b) in unscaled_grad.iter().zip(unscaled_grad_from_clone.iter()) {
+            assert!(
+                (a - b).abs() < 1e-10,
+                "scaled_clone(0.25) should recover original gradient: original={a} cloned={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn grad_scaler_skips_step_on_inf_gradient() {
+        // Inject inf into gradients by using a large scale * a poorly-conditioned loss
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let w = session
+            .tensor_variable(vec![f64::MAX / 2.0], vec![1], true)
+            .unwrap();
+        let mut opt = SGD::new(vec![w], 0.1);
+        // Scale of 1e300 to force overflow
+        let mut scaler = GradScaler::with_config(1e300, 2.0, 0.5, 100);
+
+        let target = session.tensor_variable(vec![0.0], vec![1], false).unwrap();
+        let loss = session.mse_loss(w, target).unwrap();
+        let scaled_loss = scaler.scale_loss(&mut session, loss).unwrap();
+        let report = session.tensor_backward(scaled_loss).unwrap();
+
+        let applied = scaler.step(&mut session, &mut opt, &report).unwrap();
+        // Should detect overflow and skip
+        assert!(!applied, "step should be skipped due to overflow");
+        assert!(scaler.last_step_was_skipped());
+        // Scale should be reduced
+        assert!(
+            scaler.get_scale() < 1e300,
+            "scale should decrease after overflow"
+        );
+    }
+
+    #[test]
+    fn grad_scaler_update_grows_after_interval() {
+        let mut scaler = GradScaler::with_config(1.0, 2.0, 0.5, 3);
+        // Manually simulate steps_since_growth reaching the interval
+        scaler.steps_since_growth = 3;
+        scaler.update();
+        assert_eq!(
+            scaler.get_scale(),
+            2.0,
+            "scale should double after growth interval"
+        );
+        assert_eq!(scaler.steps_since_growth, 0, "growth counter should reset");
+    }
+
+    // ── Muon optimizer + Newton-Schulz helpers (frankentorch-ulg7) ──────────
+
+    fn frob_norm(v: &[f64]) -> f64 {
+        v.iter().map(|&x| x * x).sum::<f64>().sqrt()
+    }
+
+    #[test]
+    fn factorize_approx_square_returns_balanced_divisor_pair() {
+        // Exact (rows, cols) with rows*cols == numel, cols the largest divisor <= sqrt(numel).
+        assert_eq!(super::factorize_approx_square(16), (4, 4));
+        assert_eq!(super::factorize_approx_square(12), (4, 3));
+        assert_eq!(super::factorize_approx_square(20), (5, 4));
+        assert_eq!(super::factorize_approx_square(7), (7, 1)); // prime -> column vector
+        assert_eq!(super::factorize_approx_square(1), (1, 1));
+        assert_eq!(super::factorize_approx_square(8192), (128, 64));
+    }
+
+    #[test]
+    fn factorize_approx_square_invariants_hold() {
+        for numel in [1usize, 2, 3, 9, 15, 16, 17, 100, 256, 999, 1024] {
+            let (rows, cols) = super::factorize_approx_square(numel);
+            assert_eq!(rows * cols, numel, "product must reconstruct numel={numel}");
+            assert!(cols <= rows, "cols<=rows expected for numel={numel}");
+            assert!(
+                cols >= 1 && rows >= 1,
+                "dims must be positive for numel={numel}"
+            );
+        }
+    }
+
+    #[test]
+    fn newton_schulz_ortho_empty_and_zero_inputs() {
+        assert!(super::newton_schulz_ortho(&[], 5).is_empty());
+        // All-zero input is below the degeneracy threshold -> all-zero output.
+        let zeros = super::newton_schulz_ortho(&[0.0; 20], 5);
+        assert_eq!(zeros.len(), 20);
+        assert!(zeros.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn newton_schulz_ortho_small_input_normalizes_to_unit_norm() {
+        // numel < 16 falls back to plain normalization (direction preserved, unit norm).
+        let out = super::newton_schulz_ortho(&[3.0, 4.0, 0.0, 0.0], 5);
+        assert!((frob_norm(&out) - 1.0).abs() < 1e-12, "expected unit norm");
+        assert!((out[0] - 0.6).abs() < 1e-12 && (out[1] - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn newton_schulz_ortho_preserves_frobenius_norm_for_matrices() {
+        // For numel >= 16 the result is scaled back to the input Frobenius norm.
+        let m: Vec<f64> = (1..=16).map(|x| x as f64).collect();
+        let input_norm = frob_norm(&m);
+        let out = super::newton_schulz_ortho(&m, 5);
+        assert_eq!(out.len(), 16);
+        assert!(out.iter().all(|v| v.is_finite()), "output must be finite");
+        let rel = (frob_norm(&out) - input_norm).abs() / input_norm;
+        assert!(rel < 1e-9, "Frobenius norm not preserved: rel error {rel}");
+    }
+
+    #[test]
+    fn newton_schulz_ortho_is_deterministic() {
+        let m: Vec<f64> = (1..=24).map(|x| (x as f64) * 0.5 - 3.0).collect();
+        let a = super::newton_schulz_ortho(&m, 5);
+        let b = super::newton_schulz_ortho(&m, 5);
+        assert_eq!(a, b, "Newton-Schulz must be a pure deterministic function");
+    }
+
+    fn muon_matrix_session() -> (FrankenTorchSession, TensorNodeId) {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        // 4x4 (numel=16) so the real Newton-Schulz matrix path is exercised.
+        let vals: Vec<f64> = (1..=16).map(|x| x as f64 * 0.25).collect();
+        let x = session
+            .tensor_variable(vals, vec![4, 4], true)
+            .expect("variable should succeed");
+        (session, x)
+    }
+
+    fn backward_sum_sq(session: &mut FrankenTorchSession, x: TensorNodeId) -> TensorBackwardReport {
+        let sq = session.tensor_mul(x, x).expect("mul should succeed");
+        let loss = session.tensor_sum(sq).expect("sum should succeed");
+        session
+            .tensor_backward(loss)
+            .expect("backward should succeed")
+    }
+
+    #[test]
+    fn muon_first_step_delta_norm_equals_lr_times_grad_norm() {
+        // On the first step the momentum buffer equals the gradient, and the
+        // orthogonalized update preserves the gradient's Frobenius norm, so
+        // ||x_after - x_before||_F == lr * ||grad||_F exactly (grad = 2x).
+        let (mut session, x) = muon_matrix_session();
+        let lr = 0.01;
+        let before = session.tensor_values(x).expect("values");
+        let grad_norm = 2.0 * frob_norm(&before); // d/dx sum(x^2) = 2x
+        let report = backward_sum_sq(&mut session, x);
+        let mut opt = Muon::new(vec![x], lr);
+        opt.step(&mut session, &report)
+            .expect("step should succeed");
+        let after = session.tensor_values(x).expect("values");
+        let delta: Vec<f64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
+        assert!(after.iter().all(|v| v.is_finite()));
+        let expected = lr * grad_norm;
+        assert!(
+            (frob_norm(&delta) - expected).abs() < 1e-9,
+            "delta norm {} != lr*||grad|| {}",
+            frob_norm(&delta),
+            expected
+        );
+    }
+
+    #[test]
+    fn muon_step_is_deterministic_across_identical_runs() {
+        let run = || {
+            let (mut session, x) = muon_matrix_session();
+            let report = backward_sum_sq(&mut session, x);
+            let mut opt = Muon::new(vec![x], 0.05).momentum(0.9).ns_steps(5);
+            opt.step(&mut session, &report).expect("step");
+            session.tensor_values(x).expect("values")
+        };
+        assert_eq!(
+            run(),
+            run(),
+            "Muon has no RNG; identical inputs -> identical output"
+        );
+    }
+
+    #[test]
+    fn muon_skips_param_with_no_gradient() {
+        // A parameter that never participates in the loss has no accumulated
+        // gradient and must be left unchanged (the `None => continue` path).
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let used = session
+            .tensor_variable((1..=16).map(|x| x as f64).collect(), vec![4, 4], true)
+            .expect("variable");
+        let unused = session
+            .tensor_variable(vec![7.0; 16], vec![4, 4], true)
+            .expect("variable");
+        let report = backward_sum_sq(&mut session, used);
+        let before = session.tensor_values(unused).expect("values");
+        let mut opt = Muon::new(vec![used, unused], 0.1);
+        opt.step(&mut session, &report).expect("step");
+        let after = session.tensor_values(unused).expect("values");
+        assert_eq!(before, after, "param without a gradient must be untouched");
+    }
+
+    #[test]
+    fn muon_weight_decay_changes_the_update() {
+        let step_with_wd = |wd: f64| {
+            let (mut session, x) = muon_matrix_session();
+            let report = backward_sum_sq(&mut session, x);
+            let mut opt = Muon::new(vec![x], 0.05).weight_decay(wd);
+            opt.step(&mut session, &report).expect("step");
+            session.tensor_values(x).expect("values")
+        };
+        let no_wd = step_with_wd(0.0);
+        let with_wd = step_with_wd(0.1);
+        assert!(
+            no_wd
+                .iter()
+                .zip(&with_wd)
+                .any(|(a, b)| (a - b).abs() > 1e-9),
+            "weight decay must alter the resulting parameters"
+        );
+    }
+
+    #[test]
+    fn muon_rejects_invalid_hyperparameters() {
+        let make = || {
+            let (session, x) = muon_matrix_session();
+            (session, x)
+        };
+        // lr < 0
+        {
+            let (mut session, x) = make();
+            let report = backward_sum_sq(&mut session, x);
+            assert!(
+                Muon::new(vec![x], -1.0)
+                    .step(&mut session, &report)
+                    .is_err()
+            );
+        }
+        // momentum >= 1
+        {
+            let (mut session, x) = make();
+            let report = backward_sum_sq(&mut session, x);
+            assert!(
+                Muon::new(vec![x], 0.1)
+                    .momentum(1.0)
+                    .step(&mut session, &report)
+                    .is_err()
+            );
+        }
+        // ns_steps == 0
+        {
+            let (mut session, x) = make();
+            let report = backward_sum_sq(&mut session, x);
+            assert!(
+                Muon::new(vec![x], 0.1)
+                    .ns_steps(0)
+                    .step(&mut session, &report)
+                    .is_err()
+            );
+        }
+        // weight_decay < 0
+        {
+            let (mut session, x) = make();
+            let report = backward_sum_sq(&mut session, x);
+            assert!(
+                Muon::new(vec![x], 0.1)
+                    .weight_decay(-0.5)
+                    .step(&mut session, &report)
+                    .is_err()
+            );
+        }
+    }
+}

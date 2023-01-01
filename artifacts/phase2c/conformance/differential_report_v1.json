@@ -1,0 +1,5474 @@
+{
+  "schema_version": "ft-conformance-differential-v1",
+  "oracle": {
+    "configured_python": "python3",
+    "active_python": "python3",
+    "available": true,
+    "message": "torch_available:2.10.0+cpu"
+  },
+  "modes": [
+    "strict",
+    "hardened"
+  ],
+  "total_checks": 284,
+  "failed_checks": 0,
+  "allowlisted_drifts": 13,
+  "blocking_drifts": 0,
+  "checks": [
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_basic",
+      "case_name": "add_basic",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_basic",
+      "case_name": "add_basic",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_basic",
+      "case_name": "add_basic",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_negative_rhs",
+      "case_name": "add_negative_rhs",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "2.500000000000000",
+      "expected": "2.500000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_negative_rhs",
+      "case_name": "add_negative_rhs",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_negative_rhs",
+      "case_name": "add_negative_rhs",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_zero_identity",
+      "case_name": "add_zero_identity",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "42.000000000000000",
+      "expected": "42.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_zero_identity",
+      "case_name": "add_zero_identity",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:add_zero_identity",
+      "case_name": "add_zero_identity",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_basic",
+      "case_name": "mul_basic",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "6.000000000000000",
+      "expected": "6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_basic",
+      "case_name": "mul_basic",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "3.000000000000000",
+      "expected": "3.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_basic",
+      "case_name": "mul_basic",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "2.000000000000000",
+      "expected": "2.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_negative_lhs",
+      "case_name": "mul_negative_lhs",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "-6.000000000000000",
+      "expected": "-6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_negative_lhs",
+      "case_name": "mul_negative_lhs",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.500000000000000",
+      "expected": "1.500000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_negative_lhs",
+      "case_name": "mul_negative_lhs",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "-4.000000000000000",
+      "expected": "-4.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_zero_absorber",
+      "case_name": "mul_zero_absorber",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "0.000000000000000",
+      "expected": "0.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_zero_absorber",
+      "case_name": "mul_zero_absorber",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "7.000000000000000",
+      "expected": "7.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/hardened:mul_zero_absorber",
+      "case_name": "mul_zero_absorber",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "0.000000000000000",
+      "expected": "0.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_basic",
+      "case_name": "add_basic",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_basic",
+      "case_name": "add_basic",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_basic",
+      "case_name": "add_basic",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_negative_rhs",
+      "case_name": "add_negative_rhs",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "2.500000000000000",
+      "expected": "2.500000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_negative_rhs",
+      "case_name": "add_negative_rhs",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_negative_rhs",
+      "case_name": "add_negative_rhs",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_zero_identity",
+      "case_name": "add_zero_identity",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "42.000000000000000",
+      "expected": "42.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_zero_identity",
+      "case_name": "add_zero_identity",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:add_zero_identity",
+      "case_name": "add_zero_identity",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_basic",
+      "case_name": "mul_basic",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "6.000000000000000",
+      "expected": "6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_basic",
+      "case_name": "mul_basic",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "3.000000000000000",
+      "expected": "3.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_basic",
+      "case_name": "mul_basic",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "2.000000000000000",
+      "expected": "2.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_negative_lhs",
+      "case_name": "mul_negative_lhs",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "-6.000000000000000",
+      "expected": "-6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_negative_lhs",
+      "case_name": "mul_negative_lhs",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.500000000000000",
+      "expected": "1.500000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_negative_lhs",
+      "case_name": "mul_negative_lhs",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "-4.000000000000000",
+      "expected": "-4.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_zero_absorber",
+      "case_name": "mul_zero_absorber",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "0.000000000000000",
+      "expected": "0.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_zero_absorber",
+      "case_name": "mul_zero_absorber",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "7.000000000000000",
+      "expected": "7.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "scalar_dac",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "scalar_dac/strict:mul_zero_absorber",
+      "case_name": "mul_zero_absorber",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "0.000000000000000",
+      "expected": "0.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/scalar_autograd_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "oracle_guard_skip",
+      "observed": "guarded_skip",
+      "expected": "guarded_skip",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "oracle_guard_skip",
+      "observed": "guarded_skip",
+      "expected": "guarded_skip",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "oracle_guard_skip",
+      "observed": "guarded_skip",
+      "expected": "guarded_skip",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "oracle_guard_skip",
+      "observed": "guarded_skip",
+      "expected": "guarded_skip",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "alias_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "contiguous",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "linear_index",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "numel",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "tensor_meta",
+      "packet_id": "FT-P2C-001",
+      "scenario_id": "tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "oracle_guard",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/tensor_meta_cases.json",
+        "artifacts/phase2c/FT-P2C-001/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:adversarial_autograd_without_cpu",
+      "case_name": "adversarial_autograd_without_cpu",
+      "mode": "hardened",
+      "comparator": "adversarial_autograd_without_cpu_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:adversarial_unknown_key",
+      "case_name": "adversarial_unknown_key",
+      "mode": "hardened",
+      "comparator": "adversarial_unknown_key_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:autograd_without_cpu_fail_closed",
+      "case_name": "autograd_without_cpu_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:composite_route_mode_split",
+      "case_name": "composite_route_mode_split",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:device_mismatch_fail_closed",
+      "case_name": "device_mismatch_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:dtype_mismatch_fail_closed",
+      "case_name": "dtype_mismatch_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:empty_keyset_fail_closed",
+      "case_name": "empty_keyset_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:no_backend_key_fail_closed",
+      "case_name": "no_backend_key_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:no_type_key_fail_closed",
+      "case_name": "no_type_key_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:strict_autograd_route",
+      "case_name": "strict_autograd_route",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:strict_autograd_route",
+      "case_name": "strict_autograd_route",
+      "mode": "hardened",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:strict_cpu_route",
+      "case_name": "strict_cpu_route",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "6.000000000000000",
+      "expected": "6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:strict_cpu_route",
+      "case_name": "strict_cpu_route",
+      "mode": "hardened",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "6.000000000000000",
+      "expected": "6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/hardened:unknown_dispatch_key_fail_closed",
+      "case_name": "unknown_dispatch_key_fail_closed",
+      "mode": "hardened",
+      "comparator": "mode_split_policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "dispatch.composite_backend_fallback",
+      "reason_code": "dispatch.composite_backend_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:adversarial_autograd_without_cpu",
+      "case_name": "adversarial_autograd_without_cpu",
+      "mode": "strict",
+      "comparator": "adversarial_autograd_without_cpu_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:adversarial_unknown_key",
+      "case_name": "adversarial_unknown_key",
+      "mode": "strict",
+      "comparator": "adversarial_unknown_key_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:autograd_without_cpu_fail_closed",
+      "case_name": "autograd_without_cpu_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:composite_route_mode_split",
+      "case_name": "composite_route_mode_split",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:device_mismatch_fail_closed",
+      "case_name": "device_mismatch_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:dtype_mismatch_fail_closed",
+      "case_name": "dtype_mismatch_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:empty_keyset_fail_closed",
+      "case_name": "empty_keyset_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:no_backend_key_fail_closed",
+      "case_name": "no_backend_key_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:no_type_key_fail_closed",
+      "case_name": "no_type_key_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:strict_autograd_route",
+      "case_name": "strict_autograd_route",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:strict_autograd_route",
+      "case_name": "strict_autograd_route",
+      "mode": "strict",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:strict_cpu_route",
+      "case_name": "strict_cpu_route",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "6.000000000000000",
+      "expected": "6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:strict_cpu_route",
+      "case_name": "strict_cpu_route",
+      "mode": "strict",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "6.000000000000000",
+      "expected": "6.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json",
+        "artifacts/phase2c/FT-P2C-002/parity_report.json"
+      ]
+    },
+    {
+      "suite": "dispatch_key",
+      "packet_id": "FT-P2C-002",
+      "scenario_id": "dispatch_key/strict:unknown_dispatch_key_fail_closed",
+      "case_name": "unknown_dispatch_key_fail_closed",
+      "mode": "strict",
+      "comparator": "mode_split_policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/dispatch_key_cases.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "hardened",
+      "comparator": "dispatch_keyset_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "hardened",
+      "comparator": "metamorphic_name_normalization",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "hardened",
+      "comparator": "out_variant_alias_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "hardened",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "hardened",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "hardened",
+      "comparator": "dispatch_keyset_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "hardened",
+      "comparator": "metamorphic_name_normalization",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "hardened",
+      "comparator": "out_variant_alias_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "hardened",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "hardened",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:dispatch_metadata_incompatible",
+      "case_name": "dispatch_metadata_incompatible",
+      "mode": "hardened",
+      "comparator": "adversarial_dispatch_metadata_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:dispatch_metadata_incompatible",
+      "case_name": "dispatch_metadata_incompatible",
+      "mode": "hardened",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:dispatch_metadata_incompatible",
+      "case_name": "dispatch_metadata_incompatible",
+      "mode": "hardened",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:malformed_schema_rejected",
+      "case_name": "malformed_schema_rejected",
+      "mode": "hardened",
+      "comparator": "adversarial_malformed_schema_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "hardened",
+      "comparator": "dispatch_keyset_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "hardened",
+      "comparator": "metamorphic_name_normalization",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "hardened",
+      "comparator": "out_variant_alias_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "hardened",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/hardened:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "hardened",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "strict",
+      "comparator": "dispatch_keyset_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "strict",
+      "comparator": "metamorphic_name_normalization",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "strict",
+      "comparator": "out_variant_alias_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "strict",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_out_schema_alignment",
+      "case_name": "add_out_schema_alignment",
+      "mode": "strict",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "strict",
+      "comparator": "dispatch_keyset_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "strict",
+      "comparator": "metamorphic_name_normalization",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "strict",
+      "comparator": "out_variant_alias_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "strict",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:add_tensor_schema_roundtrip",
+      "case_name": "add_tensor_schema_roundtrip",
+      "mode": "strict",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:dispatch_metadata_incompatible",
+      "case_name": "dispatch_metadata_incompatible",
+      "mode": "strict",
+      "comparator": "adversarial_dispatch_metadata_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:dispatch_metadata_incompatible",
+      "case_name": "dispatch_metadata_incompatible",
+      "mode": "strict",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:dispatch_metadata_incompatible",
+      "case_name": "dispatch_metadata_incompatible",
+      "mode": "strict",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:malformed_schema_rejected",
+      "case_name": "malformed_schema_rejected",
+      "mode": "strict",
+      "comparator": "adversarial_malformed_schema_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "strict",
+      "comparator": "dispatch_keyset_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "strict",
+      "comparator": "metamorphic_name_normalization",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "strict",
+      "comparator": "out_variant_alias_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "false",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "strict",
+      "comparator": "schema_parse",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "op_schema",
+      "packet_id": "FT-P2C-003",
+      "scenario_id": "op_schema/strict:operator_name_normalization",
+      "case_name": "operator_name_normalization",
+      "mode": "strict",
+      "comparator": "schema_variant_classification",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/op_schema_cases.json",
+        "artifacts/phase2c/FT-P2C-003/contract_table.md",
+        "artifacts/phase2c/FT-P2C-003/behavior_extraction_ledger.md",
+        "artifacts/phase2c/FT-P2C-003/unit_property_quality_report_v1.json"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "10.000000000000000",
+      "expected": "10.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "7.000000000000000",
+      "expected": "7.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "2.000000000000000",
+      "expected": "2.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "adversarial_hardened_reentrant_overflow_guarded",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "metamorphic_scale_relation_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "metamorphic_scale_relation_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "hardened",
+      "comparator": "policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "autograd.reentrant_depth_bounded_fallback",
+      "reason_code": "autograd.reentrant_depth_bounded_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "-0.750000000000000",
+      "expected": "-0.750000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.500000000000000",
+      "expected": "1.500000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "adversarial_hardened_reentrant_overflow_guarded",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "metamorphic_scale_relation_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "metamorphic_scale_relation_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "hardened",
+      "comparator": "policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "autograd.reentrant_depth_bounded_fallback",
+      "reason_code": "autograd.reentrant_depth_bounded_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "20.000000000000000",
+      "expected": "20.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "9.000000000000000",
+      "expected": "9.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "adversarial_hardened_reentrant_overflow_guarded",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "metamorphic_scale_relation_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "metamorphic_scale_relation_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/hardened:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "hardened",
+      "comparator": "policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "autograd.reentrant_depth_bounded_fallback",
+      "reason_code": "autograd.reentrant_depth_bounded_fallback",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "10.000000000000000",
+      "expected": "10.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "7.000000000000000",
+      "expected": "7.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "2.000000000000000",
+      "expected": "2.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "adversarial_strict_reentrant_overflow_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "metamorphic_scale_relation_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "metamorphic_scale_relation_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:composite_scheduler_dac",
+      "case_name": "composite_scheduler_dac",
+      "mode": "strict",
+      "comparator": "policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "reentrant_policy_match",
+      "observed": "guard_not_triggered",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "-0.750000000000000",
+      "expected": "-0.750000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.000000000000000",
+      "expected": "1.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "1.500000000000000",
+      "expected": "1.500000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "adversarial_strict_reentrant_overflow_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "metamorphic_scale_relation_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "metamorphic_scale_relation_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:dependency_underflow_probe",
+      "case_name": "dependency_underflow_probe",
+      "mode": "strict",
+      "comparator": "policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "reentrant_policy_match",
+      "observed": "guard_not_triggered",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "20.000000000000000",
+      "expected": "20.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "9.000000000000000",
+      "expected": "9.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "abs_tol",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "5.000000000000000",
+      "expected": "5.000000000000000",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "adversarial_strict_reentrant_overflow_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "metamorphic_scale_relation_local",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "metamorphic_scale_relation_oracle",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "autograd_scheduler",
+      "packet_id": "FT-P2C-004",
+      "scenario_id": "autograd_scheduler/strict:scheduler_chain",
+      "case_name": "scheduler_chain",
+      "mode": "strict",
+      "comparator": "policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "reentrant_policy_match",
+      "observed": "guard_not_triggered",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/autograd_scheduler_cases.json",
+        "artifacts/phase2c/FT-P2C-004/parity_report.json",
+        "artifacts/phase2c/FT-P2C-004/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-004/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "adversarial_checksum_tamper_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "adversarial_malformed_json_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "adversarial_raptorq_corruption_probe",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "adversarial_unknown_field_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "adversarial_version_mismatch_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "decode_roundtrip_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "metamorphic_entry_order_hash_invariant",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "serialization.bounded_malformed_diagnostic",
+      "reason_code": "serialization.bounded_malformed_diagnostic",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "hardened",
+      "comparator": "proof_determinism_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "adversarial_checksum_tamper_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "adversarial_malformed_json_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "adversarial_raptorq_corruption_probe",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "adversarial_unknown_field_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "adversarial_version_mismatch_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "decode_roundtrip_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "metamorphic_entry_order_hash_invariant",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "policy",
+      "status": "allowlisted_drift",
+      "allowlisted": true,
+      "drift_id": "serialization.bounded_malformed_diagnostic",
+      "reason_code": "serialization.bounded_malformed_diagnostic",
+      "observed": "true",
+      "expected": "false",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md",
+        "artifacts/phase2c/HARDENED_DEVIATION_ALLOWLIST_V1.json"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/hardened:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "hardened",
+      "comparator": "proof_determinism_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "adversarial_checksum_tamper_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "adversarial_malformed_json_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "adversarial_raptorq_corruption_probe",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "adversarial_unknown_field_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "adversarial_version_mismatch_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "decode_roundtrip_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "metamorphic_entry_order_hash_invariant",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_basic",
+      "case_name": "checkpoint_basic",
+      "mode": "strict",
+      "comparator": "proof_determinism_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "adversarial_checksum_tamper_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "adversarial_malformed_json_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "adversarial_raptorq_corruption_probe",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "adversarial_unknown_field_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "adversarial_version_mismatch_rejected",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "decode_roundtrip_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "metamorphic_entry_order_hash_invariant",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "policy",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "strict_fail_closed_mode_split",
+      "observed": "strict_fail_closed",
+      "expected": "strict_fail_closed",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    },
+    {
+      "suite": "serialization",
+      "packet_id": "FT-P2C-006",
+      "scenario_id": "serialization/strict:checkpoint_sparse_grad",
+      "case_name": "checkpoint_sparse_grad",
+      "mode": "strict",
+      "comparator": "proof_determinism_contract",
+      "status": "pass",
+      "allowlisted": false,
+      "drift_id": null,
+      "reason_code": "parity_ok",
+      "observed": "true",
+      "expected": "true",
+      "evidence_refs": [
+        "crates/ft-conformance/fixtures/serialization_cases.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.json",
+        "artifacts/phase2c/FT-P2C-006/parity_report.raptorq.json",
+        "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_packet_report_v1.json",
+        "artifacts/phase2c/FT-P2C-006/differential_reconciliation_v1.md"
+      ]
+    }
+  ]
+}

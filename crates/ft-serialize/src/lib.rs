@@ -1,0 +1,4861 @@
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::hash::Hasher;
+
+use asupersync::raptorq::decoder::{InactivationDecoder, ReceivedSymbol};
+use asupersync::raptorq::systematic::SystematicEncoder;
+use asupersync::types::ObjectId;
+use asupersync::util::DetHasher;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+pub const RAPTORQ_SIDECAR_SCHEMA_VERSION: u32 = 1;
+const MAX_CHECKPOINT_PAYLOAD_BYTES: usize = 1_048_576;
+
+/// Cap on the user-supplied `repair_symbols` input to
+/// `generate_raptorq_sidecar`. asupersync's `emit_repair`
+/// preallocates `Vec::with_capacity(count)` and uses
+/// `u32::try_from(i).expect(...)` inside its loop, so an unbounded
+/// `usize` (e.g. via `--repair-symbols 4294967296` on the CLI) can
+/// trigger an OOM allocation or a `repair count exceeds u32` panic.
+/// 1024 is well above realistic usage (the CLI default is 4 and
+/// existing fallback budgets only reach 128).
+pub const MAX_RAPTORQ_REPAIR_SYMBOLS: usize = 1024;
+
+/// Hard cap on the *computed* repair count actually passed to
+/// asupersync. The user-supplied value may be combined with the
+/// k_prime padding (`min_repair_symbols`) and an 8-symbol headroom
+/// before reaching the encoder; the hard cap catches pathological
+/// payloads where `min_repair_symbols` alone is enormous (the RFC
+/// 6330 maximum k_prime is 56403). 65 536 is comfortably below any
+/// memory or u32 boundary while still leaving room for realistic
+/// padding.
+const RAPTORQ_REPAIR_COUNT_HARD_CAP: usize = 65_536;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotEntry {
+    pub node_id: usize,
+    pub value: f64,
+    pub grad: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointMode {
+    Strict,
+    Hardened,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeMode {
+    Strict,
+    Hardened,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointEnvelope {
+    pub schema_version: u32,
+    pub mode: CheckpointMode,
+    pub entries: Vec<SnapshotEntry>,
+    pub source_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairSymbolRecord {
+    pub esi: u32,
+    pub degree: usize,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaptorQSidecar {
+    pub schema_version: u32,
+    pub source_hash: String,
+    pub symbol_size: usize,
+    pub source_symbol_count: usize,
+    pub repair_symbol_count: usize,
+    pub constraints_symbol_count: usize,
+    pub seed: u64,
+    pub object_id_high: u64,
+    pub object_id_low: u64,
+    pub repair_manifest: Vec<RepairSymbolRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeProofArtifact {
+    pub schema_version: u8,
+    pub source_hash: String,
+    pub proof_hash: u64,
+    pub proof_hash_hex: String,
+    pub received_symbol_count: usize,
+    pub recovered_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerializeError {
+    InvalidJson { diagnostic: String },
+    UnknownField { field: String },
+    VersionMismatch { expected: u32, found: u32 },
+    ChecksumMismatch { expected: String, found: String },
+    IncompatiblePayload { reason: String },
+    RaptorQFailure { reason: String },
+}
+
+impl fmt::Display for SerializeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson { diagnostic } => write!(f, "invalid json: {diagnostic}"),
+            Self::UnknownField { field } => write!(f, "unknown field '{field}'"),
+            Self::VersionMismatch { expected, found } => {
+                write!(
+                    f,
+                    "schema version mismatch: expected={expected} found={found}"
+                )
+            }
+            Self::ChecksumMismatch { expected, found } => {
+                write!(f, "checksum mismatch: expected={expected} found={found}")
+            }
+            Self::IncompatiblePayload { reason } => write!(f, "incompatible payload: {reason}"),
+            Self::RaptorQFailure { reason } => write!(f, "raptorq failure: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SerializeError {}
+
+pub fn encode_checkpoint(
+    entries: &[SnapshotEntry],
+    mode: CheckpointMode,
+) -> Result<String, SerializeError> {
+    validate_checkpoint_entries_representable(entries)?;
+    let normalized_entries = normalize_entries(entries);
+    let source_hash = checkpoint_hash(CHECKPOINT_SCHEMA_VERSION, mode, &normalized_entries);
+
+    let envelope = CheckpointEnvelope {
+        schema_version: CHECKPOINT_SCHEMA_VERSION,
+        mode,
+        entries: normalized_entries,
+        source_hash,
+    };
+
+    serde_json::to_string(&envelope).map_err(|error| SerializeError::IncompatiblePayload {
+        reason: format!("checkpoint encoding failed: {error}"),
+    })
+}
+
+pub fn decode_checkpoint(
+    input: &str,
+    mode: DecodeMode,
+) -> Result<CheckpointEnvelope, SerializeError> {
+    validate_payload_size(input)?;
+    match mode {
+        DecodeMode::Strict => decode_checkpoint_strict(input),
+        DecodeMode::Hardened => decode_checkpoint_hardened(input),
+    }
+}
+
+pub fn encode_snapshot(entries: &[SnapshotEntry]) -> Result<String, SerializeError> {
+    encode_checkpoint(entries, CheckpointMode::Strict)
+}
+
+pub fn decode_snapshot(input: &str) -> Result<Vec<SnapshotEntry>, SerializeError> {
+    let envelope = decode_checkpoint(input, DecodeMode::Strict)?;
+    Ok(envelope.entries)
+}
+
+pub fn generate_raptorq_sidecar(
+    payload: &str,
+    repair_symbols: usize,
+) -> Result<(RaptorQSidecar, DecodeProofArtifact), SerializeError> {
+    // Reject excessive `repair_symbols` up-front. asupersync's
+    // emit_repair preallocates a Vec::with_capacity(count) and uses
+    // u32::try_from(i).expect(...) inside its loop, so values above
+    // u32::MAX panic and values just below cause unbounded
+    // allocation. Cap at MAX_RAPTORQ_REPAIR_SYMBOLS — well above
+    // realistic usage (CLI default is 4, existing fallback budgets
+    // reach 128) and far below any failure boundary.
+    if repair_symbols > MAX_RAPTORQ_REPAIR_SYMBOLS {
+        return Err(SerializeError::IncompatiblePayload {
+            reason: format!(
+                "repair_symbols={repair_symbols} exceeds max of {MAX_RAPTORQ_REPAIR_SYMBOLS}"
+            ),
+        });
+    }
+
+    let payload_bytes = payload.as_bytes();
+    let symbol_size = recommended_symbol_size(payload_bytes.len());
+    let source_symbols = split_source_symbols(payload_bytes, symbol_size);
+    let source_symbol_count = source_symbols.len();
+    let seed = 0x4654_5f52_4150_5451;
+
+    let decoder = InactivationDecoder::new(source_symbol_count, symbol_size, seed);
+    let params = decoder.params();
+    let min_repair_symbols = params.k_prime.saturating_sub(source_symbol_count);
+    // Keep a small deterministic headroom so decode can try alternative symbol mixes
+    // when the first linear system is singular.
+    let repair_count = repair_symbols
+        .max(1)
+        .max(min_repair_symbols)
+        .saturating_add(8);
+    if repair_count > RAPTORQ_REPAIR_COUNT_HARD_CAP {
+        // Even a small user-supplied repair_symbols can compute to a
+        // huge repair_count if min_repair_symbols (k_prime padding)
+        // is large enough on its own. Refuse loudly rather than
+        // silently capping below the count the encoder needs.
+        return Err(SerializeError::IncompatiblePayload {
+            reason: format!(
+                "computed repair_count={repair_count} exceeds hard cap of {RAPTORQ_REPAIR_COUNT_HARD_CAP} \
+                 (min_repair_symbols={min_repair_symbols} from k_prime={} - source_symbol_count={source_symbol_count})",
+                params.k_prime
+            ),
+        });
+    }
+
+    let mut encoder =
+        SystematicEncoder::new(&source_symbols, symbol_size, seed).ok_or_else(|| {
+            SerializeError::RaptorQFailure {
+                reason: "failed to initialize systematic encoder".to_string(),
+            }
+        })?;
+
+    let systematic = encoder.emit_systematic();
+    let repair = encoder.emit_repair(repair_count);
+    let constraints = decoder.constraint_symbols();
+    let source_received: Vec<ReceivedSymbol> = systematic
+        .iter()
+        .map(|symbol| ReceivedSymbol::source(symbol.esi, symbol.data.clone()))
+        .collect();
+    let repair_received: Vec<ReceivedSymbol> = repair
+        .iter()
+        .map(|symbol| {
+            let (columns, coefficients) = decoder.repair_equation(symbol.esi);
+            ReceivedSymbol::repair(symbol.esi, columns, coefficients, symbol.data.clone())
+        })
+        .collect();
+
+    let payload_hash = hash_bytes(payload_bytes);
+    let object_id = ObjectId::new(0x4654_5f43_4b50_545f, 0x4455_5241_4249_4c45);
+    let min_required = decoder.params().l;
+
+    let mut candidates: Vec<Vec<ReceivedSymbol>> = Vec::new();
+
+    let mut min_required_candidate = constraints.clone();
+    min_required_candidate.extend(source_received.clone());
+    min_required_candidate.extend(repair_received.iter().take(min_repair_symbols).cloned());
+    candidates.push(min_required_candidate);
+
+    let max_swaps = source_received
+        .len()
+        .min(repair_received.len().saturating_sub(min_repair_symbols))
+        .min(16);
+    for swap in 1..=max_swaps {
+        let mut swapped = constraints.clone();
+        swapped.extend(source_received.iter().skip(swap).cloned());
+        swapped.extend(
+            repair_received
+                .iter()
+                .take(min_repair_symbols + swap)
+                .cloned(),
+        );
+        candidates.push(swapped);
+    }
+
+    if repair_received.len() > min_repair_symbols {
+        let mut tail_repairs = constraints.clone();
+        tail_repairs.extend(source_received.iter().cloned());
+        tail_repairs.extend(
+            repair_received
+                .iter()
+                .rev()
+                .take(min_repair_symbols)
+                .cloned(),
+        );
+        candidates.push(tail_repairs);
+    }
+
+    let mut all_symbols = constraints.clone();
+    all_symbols.extend(source_received);
+    all_symbols.extend(repair_received);
+    candidates.push(all_symbols);
+
+    let mut selected_received = None;
+    let mut selected_decoded = None;
+    let mut last_error = String::from("no decode candidates attempted");
+
+    for candidate in candidates {
+        if candidate.len() < min_required {
+            continue;
+        }
+        match decoder.decode_with_proof(candidate.as_slice(), object_id, 0) {
+            Ok(decoded) => {
+                selected_received = Some(candidate);
+                selected_decoded = Some(decoded);
+                break;
+            }
+            Err((error, _proof)) => {
+                last_error = format!("{error:?}");
+            }
+        }
+    }
+
+    let received = selected_received.ok_or_else(|| SerializeError::RaptorQFailure {
+        reason: format!("decode_with_proof failed for all candidates: {last_error}"),
+    })?;
+    let decoded = selected_decoded.ok_or_else(|| SerializeError::RaptorQFailure {
+        reason: "decode_with_proof returned no decoded proof".to_string(),
+    })?;
+
+    let mut recovered = Vec::new();
+    for source_symbol in &decoded.result.source {
+        recovered.extend_from_slice(source_symbol);
+    }
+    recovered.truncate(payload_bytes.len());
+
+    if recovered != payload_bytes {
+        return Err(SerializeError::RaptorQFailure {
+            reason: "decoded payload failed deterministic recovery check".to_string(),
+        });
+    }
+
+    let proof_hash = decoded.proof.content_hash();
+
+    let sidecar = RaptorQSidecar {
+        schema_version: RAPTORQ_SIDECAR_SCHEMA_VERSION,
+        source_hash: payload_hash.clone(),
+        symbol_size,
+        source_symbol_count,
+        repair_symbol_count: repair.len(),
+        constraints_symbol_count: constraints.len(),
+        seed,
+        object_id_high: object_id.high(),
+        object_id_low: object_id.low(),
+        repair_manifest: repair
+            .iter()
+            .map(|symbol| RepairSymbolRecord {
+                esi: symbol.esi,
+                degree: symbol.degree,
+                bytes: symbol.data.len(),
+            })
+            .collect(),
+    };
+
+    let proof = DecodeProofArtifact {
+        schema_version: 1,
+        source_hash: payload_hash,
+        proof_hash,
+        proof_hash_hex: format!("det64:{proof_hash:016x}"),
+        received_symbol_count: received.len(),
+        recovered_bytes: recovered.len(),
+    };
+
+    Ok((sidecar, proof))
+}
+
+fn decode_checkpoint_strict(input: &str) -> Result<CheckpointEnvelope, SerializeError> {
+    let mut envelope: CheckpointEnvelope = serde_json::from_str(input).map_err(|error| {
+        if let Some(field) = extract_unknown_field(error.to_string().as_str()) {
+            SerializeError::UnknownField { field }
+        } else {
+            SerializeError::InvalidJson {
+                diagnostic: bounded(error.to_string().as_str(), 200),
+            }
+        }
+    })?;
+    validate_checkpoint(&envelope)?;
+    envelope.entries = normalize_entries(envelope.entries.as_slice());
+    Ok(envelope)
+}
+
+fn decode_checkpoint_hardened(input: &str) -> Result<CheckpointEnvelope, SerializeError> {
+    let raw: Value = serde_json::from_str(input).map_err(|error| SerializeError::InvalidJson {
+        diagnostic: bounded(
+            format!(
+                "{error}; payload_prefix={} ",
+                bounded(input.replace('\n', " ").as_str(), 96)
+            )
+            .as_str(),
+            220,
+        ),
+    })?;
+
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| SerializeError::IncompatiblePayload {
+            reason: "top-level checkpoint payload must be a JSON object".to_string(),
+        })?;
+
+    let allowed: BTreeSet<&str> =
+        BTreeSet::from(["schema_version", "mode", "entries", "source_hash"]);
+    for key in obj.keys() {
+        if !allowed.contains(key.as_str()) {
+            return Err(SerializeError::UnknownField { field: key.clone() });
+        }
+    }
+
+    let mut envelope: CheckpointEnvelope =
+        serde_json::from_value(raw).map_err(|error| SerializeError::IncompatiblePayload {
+            reason: bounded(error.to_string().as_str(), 200),
+        })?;
+
+    validate_checkpoint(&envelope)?;
+    envelope.entries = normalize_entries(envelope.entries.as_slice());
+    Ok(envelope)
+}
+
+fn validate_payload_size(input: &str) -> Result<(), SerializeError> {
+    let actual = input.len();
+    if actual > MAX_CHECKPOINT_PAYLOAD_BYTES {
+        return Err(SerializeError::IncompatiblePayload {
+            reason: format!(
+                "checkpoint payload exceeds max bytes: actual={actual} max={MAX_CHECKPOINT_PAYLOAD_BYTES}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_checkpoint(envelope: &CheckpointEnvelope) -> Result<(), SerializeError> {
+    if envelope.schema_version != CHECKPOINT_SCHEMA_VERSION {
+        return Err(SerializeError::VersionMismatch {
+            expected: CHECKPOINT_SCHEMA_VERSION,
+            found: envelope.schema_version,
+        });
+    }
+
+    let normalized_entries = normalize_entries(&envelope.entries);
+    let expected = checkpoint_hash(
+        envelope.schema_version,
+        envelope.mode,
+        normalized_entries.as_slice(),
+    );
+    if envelope.source_hash != expected {
+        return Err(SerializeError::ChecksumMismatch {
+            expected,
+            found: envelope.source_hash.clone(),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_checkpoint_entries_representable(
+    entries: &[SnapshotEntry],
+) -> Result<(), SerializeError> {
+    for entry in entries {
+        if !entry.value.is_finite() {
+            return Err(SerializeError::IncompatiblePayload {
+                reason: format!(
+                    "checkpoint entry contains non-finite value: node_id={} field=value",
+                    entry.node_id
+                ),
+            });
+        }
+        if let Some(grad) = entry.grad
+            && !grad.is_finite()
+        {
+            return Err(SerializeError::IncompatiblePayload {
+                reason: format!(
+                    "checkpoint entry contains non-finite value: node_id={} field=grad",
+                    entry.node_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn normalize_entries(entries: &[SnapshotEntry]) -> Vec<SnapshotEntry> {
+    let mut normalized = entries.to_vec();
+    normalized.sort_by(|left, right| {
+        left.node_id
+            .cmp(&right.node_id)
+            .then_with(|| left.value.to_bits().cmp(&right.value.to_bits()))
+            .then_with(|| match (left.grad, right.grad) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(left_grad), Some(right_grad)) => {
+                    left_grad.to_bits().cmp(&right_grad.to_bits())
+                }
+            })
+    });
+    normalized
+}
+
+fn checkpoint_hash(schema_version: u32, mode: CheckpointMode, entries: &[SnapshotEntry]) -> String {
+    let mut hasher = DetHasher::default();
+    hasher.write_u32(schema_version);
+    hasher.write_u8(match mode {
+        CheckpointMode::Strict => 1,
+        CheckpointMode::Hardened => 2,
+    });
+    for entry in entries {
+        hasher.write_u64(entry.node_id as u64);
+        hasher.write_u64(entry.value.to_bits());
+        match entry.grad {
+            Some(grad) => {
+                hasher.write_u8(1);
+                hasher.write_u64(grad.to_bits());
+            }
+            None => hasher.write_u8(0),
+        }
+    }
+    format!("det64:{:016x}", hasher.finish())
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    let mut hasher = DetHasher::default();
+    hasher.write(bytes);
+    format!("det64:{:016x}", hasher.finish())
+}
+
+fn split_source_symbols(bytes: &[u8], symbol_size: usize) -> Vec<Vec<u8>> {
+    if bytes.is_empty() {
+        return vec![vec![0u8; symbol_size]];
+    }
+
+    let mut symbols = Vec::new();
+    for chunk in bytes.chunks(symbol_size) {
+        let mut symbol = vec![0u8; symbol_size];
+        symbol[..chunk.len()].copy_from_slice(chunk);
+        symbols.push(symbol);
+    }
+    symbols
+}
+
+fn recommended_symbol_size(payload_len: usize) -> usize {
+    match payload_len {
+        0..=64 => 32,
+        65..=512 => 64,
+        513..=4096 => 128,
+        _ => 256,
+    }
+}
+
+fn extract_unknown_field(message: &str) -> Option<String> {
+    // serde_json message shape: "unknown field `x`, expected ..."
+    let marker = "unknown field `";
+    let start = message.find(marker)? + marker.len();
+    let tail = &message[start..];
+    let end = tail.find('`')?;
+    Some(tail[..end].to_string())
+}
+
+fn bounded(input: &str, max_len: usize) -> String {
+    if input.len() <= max_len {
+        input.to_string()
+    } else {
+        let mut boundary = max_len.min(input.len());
+        while boundary > 0 && !input.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        format!("{}...", &input[..boundary])
+    }
+}
+
+// ── Tensor State Dict Save/Load ─────────────────────────────────────────
+
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use ft_core::{
+    BFloat16, DType, DenseTensor, DenseTensorError, Device, Float16, TensorMeta, TensorStorage,
+};
+
+/// Magic bytes identifying a FrankenTorch state dict file.
+const FT_MAGIC: &[u8; 4] = b"FTSV";
+/// Current format version.
+const FT_STATE_FORMAT_VERSION: u32 = 1;
+const FT_DTYPE_TAG_F64: u8 = 0;
+const FT_DTYPE_TAG_F32: u8 = 1;
+const FT_DTYPE_TAG_F16: u8 = 2;
+const FT_DTYPE_TAG_BF16: u8 = 3;
+const FT_MIN_NATIVE_TENSOR_HEADER_BYTES: usize = 8 + 8 + 1; // key_len + ndim + dtype tag
+const FT_NATIVE_SAVE_BUFFER_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_endian = "little"))]
+const FT_NATIVE_HALF_VALUE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Errors from tensor state dict save/load operations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TensorIOError {
+    /// I/O failure (path, message).
+    Io { path: String, message: String },
+    /// Bad magic bytes in file header.
+    InvalidMagic,
+    /// Unsupported format version.
+    UnsupportedVersion { found: u32, max: u32 },
+    /// File is truncated or corrupt.
+    Corrupt { reason: String },
+    /// Tensor construction error.
+    TensorError(DenseTensorError),
+}
+
+impl fmt::Display for TensorIOError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => write!(f, "I/O error at '{path}': {message}"),
+            Self::InvalidMagic => write!(f, "invalid magic bytes: not a FrankenTorch state file"),
+            Self::UnsupportedVersion { found, max } => {
+                write!(
+                    f,
+                    "unsupported format version {found} (max supported: {max})"
+                )
+            }
+            Self::Corrupt { reason } => write!(f, "corrupt state file: {reason}"),
+            Self::TensorError(e) => write!(f, "tensor error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TensorIOError {}
+
+impl From<DenseTensorError> for TensorIOError {
+    fn from(e: DenseTensorError) -> Self {
+        Self::TensorError(e)
+    }
+}
+
+fn io_err(path: &str, e: std::io::Error) -> TensorIOError {
+    TensorIOError::Io {
+        path: path.to_string(),
+        message: e.to_string(),
+    }
+}
+
+fn dtype_to_tag(dtype: DType) -> Option<u8> {
+    match dtype {
+        DType::F64 => Some(FT_DTYPE_TAG_F64),
+        DType::F32 => Some(FT_DTYPE_TAG_F32),
+        DType::F16 => Some(FT_DTYPE_TAG_F16),
+        DType::BF16 => Some(FT_DTYPE_TAG_BF16),
+        _ => None,
+    }
+}
+
+fn tag_to_dtype(tag: u8) -> Result<DType, TensorIOError> {
+    match tag {
+        FT_DTYPE_TAG_F64 => Ok(DType::F64),
+        FT_DTYPE_TAG_F32 => Ok(DType::F32),
+        FT_DTYPE_TAG_F16 => Ok(DType::F16),
+        FT_DTYPE_TAG_BF16 => Ok(DType::BF16),
+        _ => Err(TensorIOError::Corrupt {
+            reason: format!("unknown dtype tag: {tag}"),
+        }),
+    }
+}
+
+fn contiguous_native_storage_bounds(
+    tensor: &DenseTensor,
+    key: &str,
+) -> Result<(usize, usize), TensorIOError> {
+    let meta = tensor.meta();
+    if !meta.is_contiguous() {
+        return Err(TensorIOError::TensorError(
+            DenseTensorError::UnsupportedLayout,
+        ));
+    }
+
+    let numel = meta.numel();
+    if numel == usize::MAX {
+        return Err(TensorIOError::Corrupt {
+            reason: format!("shape overflow in native state dict tensor '{key}'"),
+        });
+    }
+
+    let start = meta.storage_offset();
+    let end = start
+        .checked_add(numel)
+        .ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("storage span overflow in native state dict tensor '{key}'"),
+        })?;
+    let storage_len = tensor.typed_storage().len();
+    if end > storage_len {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "storage span out of range for native state dict tensor '{key}': end={end} len={storage_len}"
+            ),
+        });
+    }
+
+    Ok((start, end))
+}
+
+/// Save a state dict (map of named tensors) to a file in FrankenTorch native format.
+///
+/// Format: `FTSV` magic + version(u32) + num_tensors(u64) + per-tensor data.
+/// Each tensor: key_len(u64) + key_bytes + ndim(u64) + shape(ndim * u64) + dtype(u8) + values.
+pub fn save_state_dict<P: AsRef<Path>>(
+    state_dict: &BTreeMap<String, DenseTensor>,
+    path: P,
+) -> Result<(), TensorIOError> {
+    let path_str = path.as_ref().to_string_lossy().to_string();
+    validate_state_dict_native_save(state_dict)?;
+    let file = std::fs::File::create(&path).map_err(|e| io_err(&path_str, e))?;
+    let mut writer = BufWriter::with_capacity(FT_NATIVE_SAVE_BUFFER_BYTES, file);
+    write_state_dict_to_writer(state_dict, &mut writer, &path_str)?;
+    writer.flush().map_err(|e| io_err(&path_str, e))?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn encode_state_dict_to_bytes(
+    state_dict: &BTreeMap<String, DenseTensor>,
+) -> Result<Vec<u8>, TensorIOError> {
+    let mut encoded =
+        Vec::with_capacity(native_state_dict_encoded_capacity(state_dict).unwrap_or(0));
+    write_state_dict_to_writer(state_dict, &mut encoded, "native state dict buffer")?;
+    Ok(encoded)
+}
+
+fn validate_state_dict_native_save(
+    state_dict: &BTreeMap<String, DenseTensor>,
+) -> Result<(), TensorIOError> {
+    for (key, tensor) in state_dict {
+        let meta = tensor.meta();
+        let dtype = meta.dtype();
+        dtype_to_tag(dtype).ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("unsupported dtype for save: {dtype:?}"),
+        })?;
+        match dtype {
+            DType::F64 => {
+                tensor
+                    .contiguous_values()
+                    .map_err(TensorIOError::TensorError)?;
+            }
+            DType::F32 => {
+                tensor
+                    .contiguous_values_f32()
+                    .map_err(TensorIOError::TensorError)?;
+            }
+            DType::F16 => {
+                let (start, end) = contiguous_native_storage_bounds(tensor, key)?;
+                let TensorStorage::F16(values) = tensor.typed_storage() else {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!("tensor storage does not match dtype for '{key}'"),
+                    });
+                };
+                let _ = &values[start..end];
+            }
+            DType::BF16 => {
+                let (start, end) = contiguous_native_storage_bounds(tensor, key)?;
+                let TensorStorage::BF16(values) = tensor.typed_storage() else {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!("tensor storage does not match dtype for '{key}'"),
+                    });
+                };
+                let _ = &values[start..end];
+            }
+            other => {
+                return Err(TensorIOError::Corrupt {
+                    reason: format!("unsupported dtype for save: {other:?}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_state_dict_to_writer<W: Write>(
+    state_dict: &BTreeMap<String, DenseTensor>,
+    writer: &mut W,
+    io_path: &str,
+) -> Result<(), TensorIOError> {
+    // Magic
+    write_native_bytes(writer, FT_MAGIC, io_path)?;
+    // Version
+    write_native_bytes(writer, &FT_STATE_FORMAT_VERSION.to_le_bytes(), io_path)?;
+    // Number of tensors
+    let num_tensors = state_dict.len() as u64;
+    write_native_bytes(writer, &num_tensors.to_le_bytes(), io_path)?;
+
+    for (key, tensor) in state_dict {
+        let meta = tensor.meta();
+        let dtype_tag = dtype_to_tag(meta.dtype()).ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("unsupported dtype for save: {:?}", meta.dtype()),
+        })?;
+
+        // Key
+        let key_bytes = key.as_bytes();
+        write_native_bytes(writer, &(key_bytes.len() as u64).to_le_bytes(), io_path)?;
+        write_native_bytes(writer, key_bytes, io_path)?;
+
+        // Shape
+        let shape = meta.shape();
+        write_native_bytes(writer, &(shape.len() as u64).to_le_bytes(), io_path)?;
+        for &dim in shape {
+            write_native_bytes(writer, &(dim as u64).to_le_bytes(), io_path)?;
+        }
+
+        // DType
+        write_native_bytes(writer, &[dtype_tag], io_path)?;
+
+        // Values
+        match meta.dtype() {
+            DType::F64 => {
+                let values = tensor
+                    .contiguous_values()
+                    .map_err(TensorIOError::TensorError)?;
+                write_native_f64_values(writer, values, io_path)?;
+            }
+            DType::F32 => {
+                let values = tensor
+                    .contiguous_values_f32()
+                    .map_err(TensorIOError::TensorError)?;
+                write_native_f32_values(writer, values, io_path)?;
+            }
+            DType::F16 => {
+                let (start, end) = contiguous_native_storage_bounds(tensor, key)?;
+                let TensorStorage::F16(values) = tensor.typed_storage() else {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!("tensor storage does not match dtype for '{key}'"),
+                    });
+                };
+                write_native_f16_values(writer, &values[start..end], io_path)?;
+            }
+            DType::BF16 => {
+                let (start, end) = contiguous_native_storage_bounds(tensor, key)?;
+                let TensorStorage::BF16(values) = tensor.typed_storage() else {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!("tensor storage does not match dtype for '{key}'"),
+                    });
+                };
+                write_native_bf16_values(writer, &values[start..end], io_path)?;
+            }
+            other => {
+                return Err(TensorIOError::Corrupt {
+                    reason: format!("unsupported dtype for save: {other:?}"),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn write_native_bytes<W: Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    io_path: &str,
+) -> Result<(), TensorIOError> {
+    writer.write_all(bytes).map_err(|e| io_err(io_path, e))
+}
+
+fn write_native_f64_values<W: Write>(
+    writer: &mut W,
+    values: &[f64],
+    io_path: &str,
+) -> Result<(), TensorIOError> {
+    #[cfg(target_endian = "little")]
+    {
+        write_native_bytes(writer, bytemuck::cast_slice(values), io_path)
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &value in values {
+            write_native_bytes(writer, &value.to_le_bytes(), io_path)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_native_f32_values<W: Write>(
+    writer: &mut W,
+    values: &[f32],
+    io_path: &str,
+) -> Result<(), TensorIOError> {
+    #[cfg(target_endian = "little")]
+    {
+        write_native_bytes(writer, bytemuck::cast_slice(values), io_path)
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &value in values {
+            write_native_bytes(writer, &value.to_le_bytes(), io_path)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_native_f16_values<W: Write>(
+    writer: &mut W,
+    values: &[Float16],
+    io_path: &str,
+) -> Result<(), TensorIOError> {
+    #[cfg(target_endian = "little")]
+    {
+        write_native_bytes(writer, bytemuck::cast_slice(values), io_path)
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        write_native_u16_payload_values(writer, values, io_path, Float16::to_bits)
+    }
+}
+
+fn write_native_bf16_values<W: Write>(
+    writer: &mut W,
+    values: &[BFloat16],
+    io_path: &str,
+) -> Result<(), TensorIOError> {
+    #[cfg(target_endian = "little")]
+    {
+        write_native_bytes(writer, bytemuck::cast_slice(values), io_path)
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        write_native_u16_payload_values(writer, values, io_path, BFloat16::to_bits)
+    }
+}
+
+#[cfg(not(target_endian = "little"))]
+fn write_native_u16_payload_values<W, T, F>(
+    writer: &mut W,
+    values: &[T],
+    io_path: &str,
+    bits_of: F,
+) -> Result<(), TensorIOError>
+where
+    W: Write,
+    T: Copy,
+    F: Fn(T) -> u16,
+{
+    let values_per_chunk = FT_NATIVE_HALF_VALUE_CHUNK_BYTES / std::mem::size_of::<u16>();
+    let mut bytes = Vec::with_capacity(FT_NATIVE_HALF_VALUE_CHUNK_BYTES);
+    for chunk in values.chunks(values_per_chunk) {
+        bytes.clear();
+        let mut lanes = chunk.chunks_exact(4);
+        for lane in &mut lanes {
+            let packed = u64::from(bits_of(lane[0]))
+                | (u64::from(bits_of(lane[1])) << 16)
+                | (u64::from(bits_of(lane[2])) << 32)
+                | (u64::from(bits_of(lane[3])) << 48);
+            bytes.extend_from_slice(&packed.to_le_bytes());
+        }
+        for &value in lanes.remainder() {
+            bytes.extend_from_slice(&bits_of(value).to_le_bytes());
+        }
+        write_native_bytes(writer, &bytes, io_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn native_state_dict_encoded_capacity(state_dict: &BTreeMap<String, DenseTensor>) -> Option<usize> {
+    let mut capacity = FT_MAGIC.len().checked_add(4)?.checked_add(8)?;
+    for (key, tensor) in state_dict {
+        let meta = tensor.meta();
+        dtype_to_tag(meta.dtype())?;
+        let numel = meta.numel();
+        if numel == usize::MAX {
+            return None;
+        }
+        let value_bytes = numel.checked_mul(meta.dtype().element_size())?;
+        capacity = capacity
+            .checked_add(8)?
+            .checked_add(key.len())?
+            .checked_add(8)?
+            .checked_add(meta.shape().len().checked_mul(8)?)?
+            .checked_add(1)?
+            .checked_add(value_bytes)?;
+    }
+    Some(capacity)
+}
+
+/// Load a state dict from a FrankenTorch native format file.
+pub fn load_state_dict<P: AsRef<Path>>(
+    path: P,
+) -> Result<BTreeMap<String, DenseTensor>, TensorIOError> {
+    let path_str = path.as_ref().to_string_lossy().to_string();
+    let data = std::fs::read(&path).map_err(|e| io_err(&path_str, e))?;
+    load_state_dict_from_bytes(&data)
+}
+
+/// Load a state dict from raw bytes.
+pub fn load_state_dict_from_bytes(
+    data: &[u8],
+) -> Result<BTreeMap<String, DenseTensor>, TensorIOError> {
+    let mut pos = 0;
+
+    // Magic
+    if data.len() < 4 || &data[0..4] != FT_MAGIC {
+        return Err(TensorIOError::InvalidMagic);
+    }
+    pos += 4;
+
+    // Version
+    let version = read_u32(data, &mut pos)?;
+    if version > FT_STATE_FORMAT_VERSION {
+        return Err(TensorIOError::UnsupportedVersion {
+            found: version,
+            max: FT_STATE_FORMAT_VERSION,
+        });
+    }
+
+    // Number of tensors — bound by the smallest possible per-tensor header.
+    // Value bytes and shape dimensions are validated after parsing each tensor;
+    // this early guard must stay conservative so valid compact tensors (for
+    // example F16 scalar tensors under an empty key) are not rejected.
+    let num_tensors = read_usize(data, &mut pos, "tensor count")?;
+    let remaining = data.len().saturating_sub(pos);
+    let min_tensor_bytes = FT_MIN_NATIVE_TENSOR_HEADER_BYTES;
+    let max_possible = remaining / min_tensor_bytes;
+    if num_tensors > max_possible {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "claimed {num_tensors} tensors but only {remaining} bytes remain (min {min_tensor_bytes} per tensor)"
+            ),
+        });
+    }
+
+    let mut result = BTreeMap::new();
+    for _ in 0..num_tensors {
+        // Key
+        let key_len = read_usize(data, &mut pos, "key length")?;
+        let key_end = pos
+            .checked_add(key_len)
+            .ok_or_else(|| TensorIOError::Corrupt {
+                reason: "key length overflow".to_string(),
+            })?;
+        if key_end > data.len() {
+            return Err(TensorIOError::Corrupt {
+                reason: "truncated key data".to_string(),
+            });
+        }
+        let key =
+            String::from_utf8(data[pos..key_end].to_vec()).map_err(|_| TensorIOError::Corrupt {
+                reason: "invalid UTF-8 in key".to_string(),
+            })?;
+        pos = key_end;
+        let entry = match result.entry(key) {
+            Entry::Vacant(entry) => entry,
+            Entry::Occupied(entry) => {
+                return Err(TensorIOError::Corrupt {
+                    reason: format!(
+                        "duplicate tensor key in native state dict: '{}'",
+                        entry.key()
+                    ),
+                });
+            }
+        };
+        let key = entry.key();
+
+        // Shape
+        let ndim = read_usize(data, &mut pos, "ndim")?;
+        let remaining = data.len().saturating_sub(pos);
+        let max_ndim = remaining / 8;
+        if ndim > max_ndim {
+            return Err(TensorIOError::Corrupt {
+                reason: format!("truncated shape data for tensor '{key}'"),
+            });
+        }
+        let mut shape = Vec::with_capacity(ndim);
+        let mut numel = 1usize;
+        let mut shape_overflow = false;
+        for _ in 0..ndim {
+            let dim = read_u64(data, &mut pos)?;
+            let dim = usize::try_from(dim).map_err(|_| TensorIOError::Corrupt {
+                reason: format!("shape dimension exceeds usize for tensor '{key}'"),
+            })?;
+            if !shape_overflow {
+                if let Some(next) = numel.checked_mul(dim) {
+                    numel = next;
+                } else {
+                    shape_overflow = true;
+                }
+            }
+            shape.push(dim);
+        }
+
+        // DType
+        if pos >= data.len() {
+            return Err(TensorIOError::Corrupt {
+                reason: "truncated dtype".to_string(),
+            });
+        }
+        let dtype = tag_to_dtype(data[pos])?;
+        pos += 1;
+
+        // Values — use checked arithmetic to reject adversarial shapes
+        if shape_overflow {
+            return Err(TensorIOError::Corrupt {
+                reason: format!("shape overflow in native state dict tensor '{key}'"),
+            });
+        }
+        let meta = TensorMeta::from_shape(shape, dtype, Device::Cpu);
+
+        let tensor = match dtype {
+            DType::F64 => {
+                let values = read_f64_payload(data, &mut pos, numel, key)?;
+                DenseTensor::from_storage(meta, values)?
+            }
+            DType::F32 => {
+                let values = read_f32_payload(data, &mut pos, numel, key)?;
+                DenseTensor::from_storage_f32(meta, values)?
+            }
+            DType::F16 => {
+                let values = read_f16_payload(data, &mut pos, numel, key)?;
+                DenseTensor::from_storage_f16(meta, values)?
+            }
+            DType::BF16 => {
+                let values = read_bf16_payload(data, &mut pos, numel, key)?;
+                DenseTensor::from_storage_bf16(meta, values)?
+            }
+            _ => {
+                return Err(TensorIOError::Corrupt {
+                    reason: format!("unsupported dtype in file: {dtype:?}"),
+                });
+            }
+        };
+
+        entry.insert(tensor);
+    }
+
+    if pos != data.len() {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "trailing bytes after state dict payload: remaining={}",
+                data.len() - pos
+            ),
+        });
+    }
+
+    Ok(result)
+}
+
+fn native_payload_end(
+    pos: usize,
+    numel: usize,
+    bytes_per_value: usize,
+    dtype: &str,
+    key: &str,
+) -> Result<usize, TensorIOError> {
+    let needed = numel
+        .checked_mul(bytes_per_value)
+        .ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("byte count overflow for {dtype} tensor '{key}'"),
+        })?;
+    pos.checked_add(needed)
+        .ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("byte count overflow for {dtype} tensor '{key}'"),
+        })
+}
+
+fn native_payload<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    numel: usize,
+    bytes_per_value: usize,
+    dtype: &str,
+    key: &str,
+    truncated_reason: &'static str,
+) -> Result<&'a [u8], TensorIOError> {
+    let end = native_payload_end(*pos, numel, bytes_per_value, dtype, key)?;
+    if end > data.len() {
+        return Err(TensorIOError::Corrupt {
+            reason: truncated_reason.to_string(),
+        });
+    }
+    let payload = &data[*pos..end];
+    *pos = end;
+    Ok(payload)
+}
+
+fn read_f64_payload(
+    data: &[u8],
+    pos: &mut usize,
+    numel: usize,
+    key: &str,
+) -> Result<Vec<f64>, TensorIOError> {
+    let payload = native_payload(data, pos, numel, 8, "f64", key, "truncated f64 data")?;
+    if numel == 4 {
+        return Ok(vec![
+            f64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+                payload[7],
+            ]),
+            f64::from_le_bytes([
+                payload[8],
+                payload[9],
+                payload[10],
+                payload[11],
+                payload[12],
+                payload[13],
+                payload[14],
+                payload[15],
+            ]),
+            f64::from_le_bytes([
+                payload[16],
+                payload[17],
+                payload[18],
+                payload[19],
+                payload[20],
+                payload[21],
+                payload[22],
+                payload[23],
+            ]),
+            f64::from_le_bytes([
+                payload[24],
+                payload[25],
+                payload[26],
+                payload[27],
+                payload[28],
+                payload[29],
+                payload[30],
+                payload[31],
+            ]),
+        ]);
+    }
+    let mut values = Vec::with_capacity(numel);
+    for chunk in payload.chunks_exact(8) {
+        values.push(f64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+    Ok(values)
+}
+
+fn read_f32_payload(
+    data: &[u8],
+    pos: &mut usize,
+    numel: usize,
+    key: &str,
+) -> Result<Vec<f32>, TensorIOError> {
+    let payload = native_payload(data, pos, numel, 4, "f32", key, "truncated f32 data")?;
+    let mut values = Vec::with_capacity(numel);
+    for chunk in payload.chunks_exact(4) {
+        values.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(values)
+}
+
+fn read_f16_payload(
+    data: &[u8],
+    pos: &mut usize,
+    numel: usize,
+    key: &str,
+) -> Result<Vec<Float16>, TensorIOError> {
+    let payload = native_payload(data, pos, numel, 2, "f16", key, "truncated f16 data")?;
+    let mut values = Vec::with_capacity(numel);
+    for chunk in payload.chunks_exact(2) {
+        values.push(Float16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(values)
+}
+
+fn read_bf16_payload(
+    data: &[u8],
+    pos: &mut usize,
+    numel: usize,
+    key: &str,
+) -> Result<Vec<BFloat16>, TensorIOError> {
+    let payload = native_payload(data, pos, numel, 2, "bf16", key, "truncated bf16 data")?;
+    let mut values = Vec::with_capacity(numel);
+    for chunk in payload.chunks_exact(2) {
+        values.push(BFloat16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(values)
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, TensorIOError> {
+    let bytes = read_fixed_bytes::<4>(data, pos, "truncated u32")?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, TensorIOError> {
+    let bytes = read_fixed_bytes::<8>(data, pos, "truncated u64")?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_usize(data: &[u8], pos: &mut usize, context: &str) -> Result<usize, TensorIOError> {
+    let value = read_u64(data, pos)?;
+    usize::try_from(value).map_err(|_| TensorIOError::Corrupt {
+        reason: format!("{context} exceeds usize"),
+    })
+}
+
+fn read_fixed_bytes<const N: usize>(
+    data: &[u8],
+    pos: &mut usize,
+    truncated_reason: &'static str,
+) -> Result<[u8; N], TensorIOError> {
+    let end = pos.checked_add(N).ok_or_else(|| TensorIOError::Corrupt {
+        reason: truncated_reason.to_string(),
+    })?;
+    if end > data.len() {
+        return Err(TensorIOError::Corrupt {
+            reason: truncated_reason.to_string(),
+        });
+    }
+    let bytes = bytes_to_array::<N>(&data[*pos..end], truncated_reason)?;
+    *pos = end;
+    Ok(bytes)
+}
+
+fn bytes_to_array<const N: usize>(data: &[u8], reason: &str) -> Result<[u8; N], TensorIOError> {
+    data.try_into().map_err(|_| TensorIOError::Corrupt {
+        reason: reason.to_string(),
+    })
+}
+
+// ── ONNX Export Support ────────────────────────────────────────────────
+
+pub const ONNX_IR_VERSION: i64 = 8;
+pub const ONNX_DEFAULT_OPSET_VERSION: i64 = 17;
+
+const ONNX_PROTOBUF_WIRE_VARINT: u64 = 0;
+const ONNX_PROTOBUF_WIRE_FIXED64: u64 = 1;
+const ONNX_PROTOBUF_WIRE_LENGTH_DELIMITED: u64 = 2;
+const ONNX_PROTOBUF_WIRE_FIXED32: u64 = 5;
+
+const ONNX_TENSOR_PROTO_FLOAT: i32 = 1;
+const ONNX_TENSOR_PROTO_DOUBLE: i32 = 11;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnnxLinearExportConfig {
+    pub graph_name: String,
+    pub input_name: String,
+    pub output_name: String,
+    pub weight_name: String,
+    pub bias_name: Option<String>,
+    pub batch_size: Option<usize>,
+    pub opset_version: i64,
+}
+
+impl OnnxLinearExportConfig {
+    pub fn new(
+        graph_name: impl Into<String>,
+        input_name: impl Into<String>,
+        output_name: impl Into<String>,
+        weight_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            graph_name: graph_name.into(),
+            input_name: input_name.into(),
+            output_name: output_name.into(),
+            weight_name: weight_name.into(),
+            bias_name: Some("bias".to_string()),
+            batch_size: None,
+            opset_version: ONNX_DEFAULT_OPSET_VERSION,
+        }
+    }
+}
+
+pub fn save_linear_onnx<P: AsRef<Path>>(
+    config: &OnnxLinearExportConfig,
+    weight: &DenseTensor,
+    bias: Option<&DenseTensor>,
+    path: P,
+) -> Result<(), TensorIOError> {
+    let path_str = path.as_ref().to_string_lossy().to_string();
+    let encoded = export_linear_onnx_to_bytes(config, weight, bias)?;
+    std::fs::write(&path, encoded).map_err(|e| io_err(&path_str, e))?;
+    Ok(())
+}
+
+pub fn export_linear_onnx_to_bytes(
+    config: &OnnxLinearExportConfig,
+    weight: &DenseTensor,
+    bias: Option<&DenseTensor>,
+) -> Result<Vec<u8>, TensorIOError> {
+    validate_onnx_name("graph_name", &config.graph_name)?;
+    validate_onnx_name("input_name", &config.input_name)?;
+    validate_onnx_name("output_name", &config.output_name)?;
+    validate_onnx_name("weight_name", &config.weight_name)?;
+    if let Some(name) = &config.bias_name {
+        validate_onnx_name("bias_name", name)?;
+    }
+    if config.opset_version <= 0 {
+        return Err(TensorIOError::Corrupt {
+            reason: "ONNX opset_version must be positive".to_string(),
+        });
+    }
+
+    let weight_shape = validate_onnx_linear_weight(weight)?;
+    let out_features = weight_shape[0];
+    let in_features = weight_shape[1];
+    let dtype = weight.meta().dtype();
+    let elem_type = onnx_tensor_elem_type(dtype)?;
+
+    let transposed_weight = transposed_linear_weight_values(weight, in_features, out_features)?;
+    let bias_values = match bias {
+        Some(tensor) => Some(validate_onnx_linear_bias(tensor, dtype, out_features)?),
+        None => None,
+    };
+    let bias_name = match (&config.bias_name, &bias_values) {
+        (Some(name), Some(_)) => Some(name.as_str()),
+        (None, Some(_)) => {
+            return Err(TensorIOError::Corrupt {
+                reason: "ONNX Linear export received bias tensor without bias_name".to_string(),
+            });
+        }
+        _ => None,
+    };
+
+    let weight_initializer = encode_onnx_tensor(
+        &config.weight_name,
+        &[in_features, out_features],
+        dtype,
+        &transposed_weight,
+    )?;
+    let bias_initializer = match (bias_name, bias_values) {
+        (Some(name), Some(values)) => {
+            Some(encode_onnx_tensor(name, &[out_features], dtype, &values)?)
+        }
+        _ => None,
+    };
+
+    let mut graph = Vec::new();
+    let matmul_output = format!("{}_matmul", config.output_name);
+    let matmul_node = encode_onnx_node(
+        "frankentorch_linear_matmul",
+        "MatMul",
+        &[config.input_name.as_str(), config.weight_name.as_str()],
+        &[matmul_output.as_str()],
+    );
+    push_message_field(&mut graph, 1, &matmul_node);
+
+    if let Some(name) = bias_name {
+        let add_node = encode_onnx_node(
+            "frankentorch_linear_bias",
+            "Add",
+            &[matmul_output.as_str(), name],
+            &[config.output_name.as_str()],
+        );
+        push_message_field(&mut graph, 1, &add_node);
+    } else {
+        let identity_node = encode_onnx_node(
+            "frankentorch_linear_output",
+            "Identity",
+            &[matmul_output.as_str()],
+            &[config.output_name.as_str()],
+        );
+        push_message_field(&mut graph, 1, &identity_node);
+    }
+
+    push_string_field(&mut graph, 2, &config.graph_name);
+    push_message_field(&mut graph, 5, &weight_initializer);
+    if let Some(initializer) = &bias_initializer {
+        push_message_field(&mut graph, 5, initializer);
+    }
+
+    let input_shape = onnx_linear_io_shape(config.batch_size, in_features)?;
+    let output_shape = onnx_linear_io_shape(config.batch_size, out_features)?;
+    let input_value = encode_onnx_value_info(&config.input_name, elem_type, &input_shape);
+    let output_value = encode_onnx_value_info(&config.output_name, elem_type, &output_shape);
+    push_message_field(&mut graph, 11, &input_value);
+    push_message_field(&mut graph, 12, &output_value);
+
+    let opset = encode_onnx_opset_import(config.opset_version);
+    let mut model = Vec::new();
+    push_i64_field(&mut model, 1, ONNX_IR_VERSION)?;
+    push_string_field(&mut model, 2, "frankentorch");
+    push_message_field(&mut model, 7, &graph);
+    push_message_field(&mut model, 8, &opset);
+    Ok(model)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnnxDim {
+    Value(usize),
+    Param(String),
+}
+
+fn onnx_linear_io_shape(
+    batch_size: Option<usize>,
+    features: usize,
+) -> Result<Vec<OnnxDim>, TensorIOError> {
+    let mut shape = Vec::with_capacity(2);
+    match batch_size {
+        Some(batch) => {
+            usize_to_i64(batch, "ONNX batch dimension")?;
+            shape.push(OnnxDim::Value(batch));
+        }
+        None => shape.push(OnnxDim::Param("batch".to_string())),
+    }
+    usize_to_i64(features, "ONNX feature dimension")?;
+    shape.push(OnnxDim::Value(features));
+    Ok(shape)
+}
+
+fn validate_onnx_name(field: &str, value: &str) -> Result<(), TensorIOError> {
+    if value.is_empty() {
+        return Err(TensorIOError::Corrupt {
+            reason: format!("ONNX {field} must be non-empty"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_onnx_linear_weight(weight: &DenseTensor) -> Result<[usize; 2], TensorIOError> {
+    if !matches!(weight.meta().dtype(), DType::F64 | DType::F32) {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "ONNX Linear export supports F64/F32 weights, got {:?}",
+                weight.meta().dtype()
+            ),
+        });
+    }
+    let shape = weight.meta().shape();
+    if shape.len() != 2 {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "ONNX Linear weight must be rank 2 [out_features, in_features], got {shape:?}"
+            ),
+        });
+    }
+    if shape[0] == 0 || shape[1] == 0 {
+        return Err(TensorIOError::Corrupt {
+            reason: "ONNX Linear weight dimensions must be non-zero".to_string(),
+        });
+    }
+    usize_to_i64(shape[0], "ONNX Linear out_features")?;
+    usize_to_i64(shape[1], "ONNX Linear in_features")?;
+    Ok([shape[0], shape[1]])
+}
+
+fn validate_onnx_linear_bias(
+    bias: &DenseTensor,
+    dtype: DType,
+    out_features: usize,
+) -> Result<Vec<f64>, TensorIOError> {
+    if bias.meta().dtype() != dtype {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "ONNX Linear bias dtype {:?} does not match weight dtype {dtype:?}",
+                bias.meta().dtype()
+            ),
+        });
+    }
+    let shape = bias.meta().shape();
+    if shape != [out_features] {
+        return Err(TensorIOError::Corrupt {
+            reason: format!("ONNX Linear bias shape must be [{out_features}], got {shape:?}"),
+        });
+    }
+    contiguous_tensor_values_as_f64(bias)
+}
+
+fn transposed_linear_weight_values(
+    weight: &DenseTensor,
+    in_features: usize,
+    out_features: usize,
+) -> Result<Vec<f64>, TensorIOError> {
+    let values = contiguous_tensor_values_as_f64(weight)?;
+    let mut transposed = Vec::with_capacity(values.len());
+    for in_idx in 0..in_features {
+        for out_idx in 0..out_features {
+            transposed.push(values[out_idx * in_features + in_idx]);
+        }
+    }
+    Ok(transposed)
+}
+
+fn contiguous_tensor_values_as_f64(tensor: &DenseTensor) -> Result<Vec<f64>, TensorIOError> {
+    match tensor.meta().dtype() {
+        DType::F64 => Ok(tensor
+            .contiguous_values()
+            .map_err(TensorIOError::TensorError)?
+            .to_vec()),
+        DType::F32 => Ok(tensor
+            .contiguous_values_f32()
+            .map_err(TensorIOError::TensorError)?
+            .iter()
+            .map(|&value| f64::from(value))
+            .collect()),
+        dtype => Err(TensorIOError::Corrupt {
+            reason: format!("ONNX tensor dtype {dtype:?} cannot be exported as float data"),
+        }),
+    }
+}
+
+fn onnx_tensor_elem_type(dtype: DType) -> Result<i32, TensorIOError> {
+    match dtype {
+        DType::F64 => Ok(ONNX_TENSOR_PROTO_DOUBLE),
+        DType::F32 => Ok(ONNX_TENSOR_PROTO_FLOAT),
+        other => Err(TensorIOError::Corrupt {
+            reason: format!("ONNX tensor dtype {other:?} is unsupported"),
+        }),
+    }
+}
+
+fn encode_onnx_opset_import(version: i64) -> Vec<u8> {
+    let mut message = Vec::new();
+    push_i64_field(&mut message, 2, version).expect("positive opset version encodes");
+    message
+}
+
+fn encode_onnx_node(name: &str, op_type: &str, inputs: &[&str], outputs: &[&str]) -> Vec<u8> {
+    let mut message = Vec::new();
+    for input in inputs {
+        push_string_field(&mut message, 1, input);
+    }
+    for output in outputs {
+        push_string_field(&mut message, 2, output);
+    }
+    push_string_field(&mut message, 3, name);
+    push_string_field(&mut message, 4, op_type);
+    message
+}
+
+fn encode_onnx_tensor(
+    name: &str,
+    dims: &[usize],
+    dtype: DType,
+    values: &[f64],
+) -> Result<Vec<u8>, TensorIOError> {
+    let expected_len = dims.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim).ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("ONNX tensor '{name}' shape overflow"),
+        })
+    })?;
+    if values.len() != expected_len {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "ONNX tensor '{name}' value length {} does not match shape product {expected_len}",
+                values.len()
+            ),
+        });
+    }
+
+    let mut message = Vec::new();
+    for &dim in dims {
+        push_i64_field(&mut message, 1, usize_to_i64(dim, "ONNX tensor dim")?)?;
+    }
+    push_i32_field(&mut message, 2, onnx_tensor_elem_type(dtype)?)?;
+    match dtype {
+        DType::F64 => {
+            for &value in values {
+                push_f64_field(&mut message, 10, value);
+            }
+        }
+        DType::F32 => {
+            for &value in values {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                push_f32_field(&mut message, 4, value as f32);
+            }
+        }
+        other => {
+            return Err(TensorIOError::Corrupt {
+                reason: format!("ONNX tensor dtype {other:?} is unsupported"),
+            });
+        }
+    }
+    push_string_field(&mut message, 8, name);
+    Ok(message)
+}
+
+fn encode_onnx_value_info(name: &str, elem_type: i32, shape: &[OnnxDim]) -> Vec<u8> {
+    let mut tensor_shape = Vec::new();
+    for dim in shape {
+        let mut dim_message = Vec::new();
+        match dim {
+            OnnxDim::Value(value) => {
+                push_i64_field(
+                    &mut dim_message,
+                    1,
+                    i64::try_from(*value).expect("validated dim"),
+                )
+                .expect("non-negative dim encodes");
+            }
+            OnnxDim::Param(param) => push_string_field(&mut dim_message, 2, param),
+        }
+        push_message_field(&mut tensor_shape, 1, &dim_message);
+    }
+
+    let mut tensor_type = Vec::new();
+    push_i32_field(&mut tensor_type, 1, elem_type).expect("positive elem_type encodes");
+    push_message_field(&mut tensor_type, 2, &tensor_shape);
+
+    let mut type_proto = Vec::new();
+    push_message_field(&mut type_proto, 1, &tensor_type);
+
+    let mut value_info = Vec::new();
+    push_string_field(&mut value_info, 1, name);
+    push_message_field(&mut value_info, 2, &type_proto);
+    value_info
+}
+
+fn usize_to_i64(value: usize, context: &str) -> Result<i64, TensorIOError> {
+    i64::try_from(value).map_err(|_| TensorIOError::Corrupt {
+        reason: format!("{context} exceeds ONNX int64 range"),
+    })
+}
+
+fn push_key(out: &mut Vec<u8>, field_number: u32, wire_type: u64) {
+    push_varint(out, (u64::from(field_number) << 3) | wire_type);
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(((value & 0x7f) as u8) | 0x80);
+        value >>= 7;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    out.push(value as u8);
+}
+
+fn push_i64_field(out: &mut Vec<u8>, field_number: u32, value: i64) -> Result<(), TensorIOError> {
+    let encoded = u64::try_from(value).map_err(|_| TensorIOError::Corrupt {
+        reason: format!("ONNX field {field_number} cannot encode negative int64 {value}"),
+    })?;
+    push_key(out, field_number, ONNX_PROTOBUF_WIRE_VARINT);
+    push_varint(out, encoded);
+    Ok(())
+}
+
+fn push_i32_field(out: &mut Vec<u8>, field_number: u32, value: i32) -> Result<(), TensorIOError> {
+    let encoded = u64::try_from(value).map_err(|_| TensorIOError::Corrupt {
+        reason: format!("ONNX field {field_number} cannot encode negative int32 {value}"),
+    })?;
+    push_key(out, field_number, ONNX_PROTOBUF_WIRE_VARINT);
+    push_varint(out, encoded);
+    Ok(())
+}
+
+fn push_string_field(out: &mut Vec<u8>, field_number: u32, value: &str) {
+    push_bytes_field(out, field_number, value.as_bytes());
+}
+
+fn push_message_field(out: &mut Vec<u8>, field_number: u32, message: &[u8]) {
+    push_bytes_field(out, field_number, message);
+}
+
+fn push_bytes_field(out: &mut Vec<u8>, field_number: u32, bytes: &[u8]) {
+    push_key(out, field_number, ONNX_PROTOBUF_WIRE_LENGTH_DELIMITED);
+    push_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn push_f64_field(out: &mut Vec<u8>, field_number: u32, value: f64) {
+    push_key(out, field_number, ONNX_PROTOBUF_WIRE_FIXED64);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f32_field(out: &mut Vec<u8>, field_number: u32, value: f32) {
+    push_key(out, field_number, ONNX_PROTOBUF_WIRE_FIXED32);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+// ── SafeTensors Format Support ──────────────────────────────────────────
+
+use std::borrow::Cow;
+
+use safetensors::tensor::{self as st_tensor, Dtype as StDtype, SafeTensors};
+
+/// Convert FrankenTorch DType to SafeTensors Dtype.
+fn ft_dtype_to_st(dtype: DType) -> Result<StDtype, TensorIOError> {
+    match dtype {
+        DType::F64 => Ok(StDtype::F64),
+        DType::F32 => Ok(StDtype::F32),
+        DType::F16 => Ok(StDtype::F16),
+        DType::BF16 => Ok(StDtype::BF16),
+        DType::I64 | DType::I32 | DType::Bool | DType::QInt8 | DType::QUInt8 => {
+            Err(TensorIOError::Corrupt {
+                reason: format!(
+                    "integer/bool/quantized dtypes ({dtype:?}) are not supported by the DenseTensor SafeTensors bridge"
+                ),
+            })
+        }
+        DType::Complex64 | DType::Complex128 => Err(TensorIOError::Corrupt {
+            reason: format!("complex dtypes ({dtype:?}) are not supported by SafeTensors"),
+        }),
+    }
+}
+
+/// Convert SafeTensors Dtype to FrankenTorch DType.
+fn st_dtype_to_ft(dtype: StDtype) -> Result<DType, TensorIOError> {
+    match dtype {
+        StDtype::F64 => Ok(DType::F64),
+        StDtype::F32 => Ok(DType::F32),
+        StDtype::F16 => Ok(DType::F16),
+        StDtype::BF16 => Ok(DType::BF16),
+        StDtype::I64 | StDtype::I32 | StDtype::BOOL => Err(TensorIOError::Corrupt {
+            reason: format!(
+                "integer/bool SafeTensors dtype ({dtype:?}) is unsupported by the DenseTensor loader"
+            ),
+        }),
+        other => Err(TensorIOError::Corrupt {
+            reason: format!("unsupported SafeTensors dtype: {other:?}"),
+        }),
+    }
+}
+
+/// Wrapper to implement `safetensors::View` for a `DenseTensor`.
+struct TensorViewAdapter<'a> {
+    tensor: &'a DenseTensor,
+    st_dtype: StDtype,
+    storage_start: usize,
+    storage_end: usize,
+    data_len: usize,
+}
+
+impl st_tensor::View for TensorViewAdapter<'_> {
+    fn dtype(&self) -> StDtype {
+        self.st_dtype
+    }
+
+    fn shape(&self) -> &[usize] {
+        self.tensor.meta().shape()
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        match self.tensor.typed_storage() {
+            TensorStorage::F64(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::F32(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::F16(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::BF16(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::Complex64(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.re.to_le_bytes());
+                    bytes.extend_from_slice(&value.im.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::Complex128(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.re.to_le_bytes());
+                    bytes.extend_from_slice(&value.im.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::QInt8(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::QUInt8(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                Cow::Owned(slice.to_vec())
+            }
+        }
+    }
+
+    fn data_len(&self) -> usize {
+        self.data_len
+    }
+}
+
+impl<'a> TensorViewAdapter<'a> {
+    fn try_new(
+        tensor: &'a DenseTensor,
+        st_dtype: StDtype,
+        name: &str,
+    ) -> Result<Self, TensorIOError> {
+        let meta = tensor.meta();
+        if !meta.is_contiguous() {
+            return Err(TensorIOError::Corrupt {
+                reason: format!("safetensors requires contiguous tensor '{name}'"),
+            });
+        }
+
+        let numel = meta.numel();
+        if numel == usize::MAX {
+            return Err(TensorIOError::Corrupt {
+                reason: format!("safetensors shape overflow for tensor '{name}'"),
+            });
+        }
+
+        let storage_start = meta.storage_offset();
+        let storage_end =
+            storage_start
+                .checked_add(numel)
+                .ok_or_else(|| TensorIOError::Corrupt {
+                    reason: format!("safetensors storage span overflow for tensor '{name}'"),
+                })?;
+
+        let storage_len = tensor.typed_storage().len();
+        if storage_end > storage_len {
+            return Err(TensorIOError::Corrupt {
+                reason: format!(
+                    "safetensors storage span out of range for tensor '{name}': end={storage_end} len={storage_len}"
+                ),
+            });
+        }
+
+        let element_size = meta.dtype().element_size();
+        let data_len = numel
+            .checked_mul(element_size)
+            .ok_or_else(|| TensorIOError::Corrupt {
+                reason: format!("safetensors byte length overflow for tensor '{name}'"),
+            })?;
+
+        Ok(Self {
+            tensor,
+            st_dtype,
+            storage_start,
+            storage_end,
+            data_len,
+        })
+    }
+}
+
+/// Save a state dict to a file in SafeTensors format.
+///
+/// SafeTensors is the Hugging Face standard for safe, zero-copy tensor storage.
+/// Uses a JSON header with tensor metadata followed by raw binary data.
+pub fn save_safetensors<P: AsRef<Path>>(
+    state_dict: &BTreeMap<String, DenseTensor>,
+    path: P,
+    metadata: Option<&std::collections::HashMap<String, String>>,
+) -> Result<(), TensorIOError> {
+    let path_str = path.as_ref().to_string_lossy().to_string();
+    let data = save_safetensors_to_bytes(state_dict, metadata)?;
+    std::fs::write(&path, data).map_err(|e| io_err(&path_str, e))?;
+    Ok(())
+}
+
+/// Serialize a state dict to SafeTensors bytes (no file I/O).
+/// Companion to `load_safetensors_from_bytes`; used by fuzz
+/// targets and tests that need the round-trip without touching
+/// disk. frankentorch-mwl7.
+pub fn save_safetensors_to_bytes(
+    state_dict: &BTreeMap<String, DenseTensor>,
+    metadata: Option<&std::collections::HashMap<String, String>>,
+) -> Result<Vec<u8>, TensorIOError> {
+    let views: Vec<(String, TensorViewAdapter<'_>)> = state_dict
+        .iter()
+        .map(|(name, tensor)| {
+            let st_dtype = ft_dtype_to_st(tensor.meta().dtype())?;
+            let view = TensorViewAdapter::try_new(tensor, st_dtype, name)?;
+            Ok((name.clone(), view))
+        })
+        .collect::<Result<Vec<_>, TensorIOError>>()?;
+
+    st_tensor::serialize(views, metadata.cloned()).map_err(|e| TensorIOError::Corrupt {
+        reason: format!("safetensors serialization failed: {e}"),
+    })
+}
+
+/// Load a state dict from a SafeTensors format file.
+pub fn load_safetensors<P: AsRef<Path>>(
+    path: P,
+) -> Result<BTreeMap<String, DenseTensor>, TensorIOError> {
+    let path_str = path.as_ref().to_string_lossy().to_string();
+    let data = std::fs::read(&path).map_err(|e| io_err(&path_str, e))?;
+    load_safetensors_from_bytes(&data)
+}
+
+/// Load a state dict from SafeTensors-formatted bytes.
+pub fn load_safetensors_from_bytes(
+    data: &[u8],
+) -> Result<BTreeMap<String, DenseTensor>, TensorIOError> {
+    let tensors = SafeTensors::deserialize(data).map_err(|e| TensorIOError::Corrupt {
+        reason: format!("safetensors deserialization failed: {e}"),
+    })?;
+
+    let mut result = BTreeMap::new();
+
+    for (name, view) in tensors.tensors() {
+        let dtype = st_dtype_to_ft(view.dtype())?;
+        let shape: Vec<usize> = view.shape().to_vec();
+        let raw_data = view.data();
+
+        let tensor = match dtype {
+            DType::F64 => {
+                let numel = validate_safetensors_byte_width(&name, shape.as_slice(), raw_data, 8)?;
+                let mut values = Vec::with_capacity(numel);
+                for chunk in raw_data.chunks_exact(8) {
+                    let bytes = bytes_to_array::<8>(
+                        chunk,
+                        &format!("invalid f64 payload width in SafeTensors tensor '{name}'"),
+                    )?;
+                    values.push(f64::from_le_bytes(bytes));
+                }
+                let meta = TensorMeta::from_shape(shape, DType::F64, Device::Cpu);
+                DenseTensor::from_storage(meta, values)?
+            }
+            DType::F32 => {
+                let numel = validate_safetensors_byte_width(&name, shape.as_slice(), raw_data, 4)?;
+                let mut values = Vec::with_capacity(numel);
+                for chunk in raw_data.chunks_exact(4) {
+                    let bytes = bytes_to_array::<4>(
+                        chunk,
+                        &format!("invalid f32 payload width in SafeTensors tensor '{name}'"),
+                    )?;
+                    values.push(f32::from_le_bytes(bytes));
+                }
+                let meta = TensorMeta::from_shape(shape, DType::F32, Device::Cpu);
+                DenseTensor::from_storage_f32(meta, values)?
+            }
+            DType::F16 => {
+                let numel = validate_safetensors_byte_width(&name, shape.as_slice(), raw_data, 2)?;
+                let mut values = Vec::with_capacity(numel);
+                for chunk in raw_data.chunks_exact(2) {
+                    let bytes = bytes_to_array::<2>(
+                        chunk,
+                        &format!("invalid f16 payload width in SafeTensors tensor '{name}'"),
+                    )?;
+                    values.push(ft_core::Float16::from_le_bytes(bytes));
+                }
+                let meta = TensorMeta::from_shape(shape, DType::F16, Device::Cpu);
+                DenseTensor::from_storage_f16(meta, values)?
+            }
+            DType::BF16 => {
+                let numel = validate_safetensors_byte_width(&name, shape.as_slice(), raw_data, 2)?;
+                let mut values = Vec::with_capacity(numel);
+                for chunk in raw_data.chunks_exact(2) {
+                    let bytes = bytes_to_array::<2>(
+                        chunk,
+                        &format!("invalid bf16 payload width in SafeTensors tensor '{name}'"),
+                    )?;
+                    values.push(ft_core::BFloat16::from_le_bytes(bytes));
+                }
+                let meta = TensorMeta::from_shape(shape, DType::BF16, Device::Cpu);
+                DenseTensor::from_storage_bf16(meta, values)?
+            }
+            _ => {
+                return Err(TensorIOError::Corrupt {
+                    reason: format!("unsupported dtype in SafeTensors file: {dtype:?}"),
+                });
+            }
+        };
+
+        result.insert(name, tensor);
+    }
+
+    Ok(result)
+}
+
+fn validate_safetensors_byte_width(
+    name: &str,
+    shape: &[usize],
+    raw_data: &[u8],
+    element_width: usize,
+) -> Result<usize, TensorIOError> {
+    let numel = shape.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim).ok_or_else(|| TensorIOError::Corrupt {
+            reason: format!("shape overflow in SafeTensors tensor '{name}'"),
+        })
+    })?;
+    let expected_bytes =
+        numel
+            .checked_mul(element_width)
+            .ok_or_else(|| TensorIOError::Corrupt {
+                reason: format!("byte width overflow in SafeTensors tensor '{name}'"),
+            })?;
+
+    if raw_data.len() != expected_bytes {
+        return Err(TensorIOError::Corrupt {
+            reason: format!(
+                "invalid payload width in SafeTensors tensor '{name}': expected={expected_bytes} actual={}",
+                raw_data.len()
+            ),
+        });
+    }
+
+    Ok(numel)
+}
+
+/// Load SafeTensors metadata (the string-to-string map) from a file.
+pub fn load_safetensors_metadata<P: AsRef<Path>>(
+    path: P,
+) -> Result<Option<std::collections::HashMap<String, String>>, TensorIOError> {
+    let path_str = path.as_ref().to_string_lossy().to_string();
+    let data = std::fs::read(&path).map_err(|e| io_err(&path_str, e))?;
+    let (_header_size, metadata) =
+        SafeTensors::read_metadata(&data).map_err(|e| TensorIOError::Corrupt {
+            reason: format!("safetensors metadata read failed: {e}"),
+        })?;
+
+    Ok(metadata.metadata().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    use super::{
+        CheckpointMode, DecodeMode, SerializeError, SnapshotEntry, decode_checkpoint,
+        decode_snapshot, encode_checkpoint, encode_snapshot, generate_raptorq_sidecar,
+        normalize_entries,
+    };
+
+    fn det_seed(parts: &[u64]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for value in parts {
+            for byte in value.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    fn snapshot_digest(entries: &[SnapshotEntry]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for entry in entries {
+            for byte in (entry.node_id as u64).to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for byte in entry.value.to_bits().to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            if let Some(grad) = entry.grad {
+                hash ^= 1;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                for byte in grad.to_bits().to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            } else {
+                hash ^= 0;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    fn build_property_log(
+        test_id: &str,
+        mode: &str,
+        seed: u64,
+        input_digest: u64,
+        output_digest: u64,
+        reason_code: &str,
+    ) -> BTreeMap<String, String> {
+        let mut log = BTreeMap::new();
+        log.insert("ts_utc".to_string(), "1970-01-01T00:00:00Z".to_string());
+        log.insert("suite_id".to_string(), "ft_serialize_property".to_string());
+        log.insert("test_id".to_string(), test_id.to_string());
+        log.insert("packet_id".to_string(), "FT-P2C-006".to_string());
+        log.insert(
+            "fixture_id".to_string(),
+            "serialization_property_generated".to_string(),
+        );
+        log.insert(
+            "scenario_id".to_string(),
+            format!("serialization_property/{mode}:{test_id}"),
+        );
+        log.insert("mode".to_string(), mode.to_string());
+        log.insert("seed".to_string(), seed.to_string());
+        log.insert(
+            "input_digest".to_string(),
+            format!("det64:{input_digest:016x}"),
+        );
+        log.insert(
+            "output_digest".to_string(),
+            format!("det64:{output_digest:016x}"),
+        );
+        log.insert(
+            "env_fingerprint".to_string(),
+            "det64:ft-serialize-test".to_string(),
+        );
+        log.insert(
+            "artifact_refs".to_string(),
+            "artifacts/phase2c/FT-P2C-006/unit_property_quality_report_v1.json".to_string(),
+        );
+        log.insert(
+            "replay_command".to_string(),
+            "cargo test -p ft-serialize -- --nocapture".to_string(),
+        );
+        log.insert("duration_ms".to_string(), "0".to_string());
+        log.insert("outcome".to_string(), "pass".to_string());
+        log.insert("contract_id".to_string(), reason_code.to_string());
+        log.insert("shrink_trace".to_string(), "none".to_string());
+        log.insert("reason_code".to_string(), reason_code.to_string());
+        log
+    }
+
+    #[test]
+    fn bytes_to_array_reports_corrupt_for_short_slice() {
+        let err = super::bytes_to_array::<4>(&[1, 2, 3], "short slice")
+            .expect_err("short slice should be rejected");
+        assert_eq!(
+            err,
+            super::TensorIOError::Corrupt {
+                reason: "short slice".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn read_fixed_bytes_reports_corrupt_for_truncated_input() {
+        let mut pos = 0;
+        let err = super::read_fixed_bytes::<8>(&[1, 2, 3, 4], &mut pos, "truncated bytes")
+            .expect_err("truncated bytes should be rejected");
+        assert_eq!(
+            err,
+            super::TensorIOError::Corrupt {
+                reason: "truncated bytes".to_string(),
+            }
+        );
+        assert_eq!(pos, 0);
+    }
+
+    fn assert_log_contract(log: &BTreeMap<String, String>) {
+        for key in [
+            "ts_utc",
+            "suite_id",
+            "test_id",
+            "packet_id",
+            "fixture_id",
+            "scenario_id",
+            "mode",
+            "seed",
+            "input_digest",
+            "output_digest",
+            "env_fingerprint",
+            "artifact_refs",
+            "replay_command",
+            "duration_ms",
+            "outcome",
+            "contract_id",
+            "shrink_trace",
+            "reason_code",
+        ] {
+            assert!(
+                log.contains_key(key),
+                "property log missing required key '{key}'"
+            );
+        }
+    }
+
+    fn snapshot_entry_strategy() -> impl Strategy<Value = SnapshotEntry> {
+        (
+            0usize..128usize,
+            -1_000.0f64..1_000.0f64,
+            proptest::option::of(-1_000.0f64..1_000.0f64),
+        )
+            .prop_map(|(node_id, value, grad)| SnapshotEntry {
+                node_id,
+                value,
+                grad,
+            })
+    }
+
+    fn generate_sidecar_with_retry(
+        payload: &str,
+        repair_symbols: usize,
+    ) -> Result<(super::RaptorQSidecar, super::DecodeProofArtifact), SerializeError> {
+        let mut budgets = Vec::with_capacity(7);
+        budgets.push(repair_symbols.max(1));
+        for fallback in [4usize, 8, 16, 32, 64, 128] {
+            if !budgets.contains(&fallback) {
+                budgets.push(fallback);
+            }
+        }
+
+        let mut last_error = None;
+        for budget in budgets {
+            match generate_raptorq_sidecar(payload, budget) {
+                Ok(result) => return Ok(result),
+                Err(err) => last_error = Some(err),
+            }
+        }
+
+        Err(
+            last_error.unwrap_or_else(|| SerializeError::RaptorQFailure {
+                reason: "sidecar generation attempts exhausted".to_string(),
+            }),
+        )
+    }
+
+    #[test]
+    fn checkpoint_round_trip_strict_works() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 1,
+                value: 3.0,
+                grad: Some(2.0),
+            },
+            SnapshotEntry {
+                node_id: 0,
+                value: 2.0,
+                grad: None,
+            },
+        ];
+
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+        let decoded = decode_checkpoint(&encoded, DecodeMode::Strict).expect("strict decode");
+
+        assert_eq!(decoded.entries[0].node_id, 0);
+        assert_eq!(decoded.entries[0].value, 2.0);
+        assert_eq!(decoded.entries[0].grad, None);
+        assert_eq!(decoded.entries[1].node_id, 1);
+        assert_eq!(decoded.entries[1].value, 3.0);
+        assert_eq!(decoded.entries[1].grad, Some(2.0));
+    }
+
+    #[test]
+    fn checkpoint_strict_json_contract_snapshot() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 7,
+                value: -0.5,
+                grad: Some(1.25),
+            },
+            SnapshotEntry {
+                node_id: 3,
+                value: 1.0,
+                grad: None,
+            },
+            SnapshotEntry {
+                node_id: 7,
+                value: 2.0,
+                grad: Some(-3.5),
+            },
+        ];
+
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::from_str::<serde_json::Value>(&encoded)
+                .expect("strict checkpoint JSON must parse"),
+        )
+        .expect("pretty checkpoint JSON should serialize");
+
+        insta::assert_snapshot!("strict_checkpoint_json_contract", pretty);
+    }
+
+    #[test]
+    fn checkpoint_hardened_json_contract_snapshot() {
+        // Golden snapshot for the Hardened-mode checkpoint envelope.
+        // The Strict counterpart freezes the JSON contract for
+        // schema_version, entry canonicalization, and the det64
+        // source_hash; this companion locks the Hardened mode wire
+        // format so a future schema change to either mode is forced
+        // through a snapshot review. Reuses the same input fixture
+        // as the strict test so any divergence is purely
+        // mode-attributable (mode tag + a distinct det64 hash via
+        // the schema_version=2 path).
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 7,
+                value: -0.5,
+                grad: Some(1.25),
+            },
+            SnapshotEntry {
+                node_id: 3,
+                value: 1.0,
+                grad: None,
+            },
+            SnapshotEntry {
+                node_id: 7,
+                value: 2.0,
+                grad: Some(-3.5),
+            },
+        ];
+
+        let encoded = encode_checkpoint(&entries, CheckpointMode::Hardened)
+            .expect("hardened encode should work");
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::from_str::<serde_json::Value>(&encoded)
+                .expect("hardened checkpoint JSON must parse"),
+        )
+        .expect("pretty checkpoint JSON should serialize");
+
+        insta::assert_snapshot!("hardened_checkpoint_json_contract", pretty);
+    }
+
+    #[test]
+    fn decode_proof_artifact_json_contract_snapshot() {
+        // Companion to raptorq_sidecar_json_contract_snapshot (uptn).
+        // DecodeProofArtifact is the deterministic proof half of the
+        // pair returned by generate_raptorq_sidecar — same fixture,
+        // different struct. The existing raptorq fuzz target asserts
+        // proof == proof_repeat across re-invocations, so this
+        // snapshot is stable. Pins schema_version, source_hash,
+        // proof_hash, proof_hash_hex, received_symbol_count,
+        // recovered_bytes. Tracked under frankentorch-6jfc.
+        let (_sidecar, proof) = generate_raptorq_sidecar("hello frankentorch", 4)
+            .expect("raptorq sidecar generation should succeed");
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::to_value(&proof).expect("proof serializes to Value"),
+        )
+        .expect("pretty proof JSON should serialize");
+        insta::assert_snapshot!("decode_proof_artifact_json_contract", pretty);
+    }
+
+    #[test]
+    fn raptorq_sidecar_json_contract_snapshot() {
+        // Golden snapshot of the RaptorQSidecar wire-format contract
+        // for a fixed payload + repair_symbols. generate_raptorq_sidecar
+        // is deterministic (the existing raptorq fuzz target asserts
+        // sidecar == sidecar_repeat across re-invocations) so this
+        // snapshot is stable. Companion to the strict/hardened
+        // checkpoint envelope snapshots (mkgv/it5r/cn68v).
+        // Tracked under frankentorch-uptn.
+        let (sidecar, _proof) = generate_raptorq_sidecar("hello frankentorch", 4)
+            .expect("raptorq sidecar generation should succeed");
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::to_value(&sidecar).expect("sidecar serializes to Value"),
+        )
+        .expect("pretty sidecar JSON should serialize");
+        insta::assert_snapshot!("raptorq_sidecar_json_contract", pretty);
+    }
+
+    #[test]
+    fn strict_decode_canonicalizes_entry_order() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 2,
+                value: 20.0,
+                grad: None,
+            },
+            SnapshotEntry {
+                node_id: 0,
+                value: 0.0,
+                grad: Some(1.0),
+            },
+            SnapshotEntry {
+                node_id: 1,
+                value: 10.0,
+                grad: None,
+            },
+        ];
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&encoded).expect("valid encoded checkpoint");
+        let mut reversed_entries = payload["entries"]
+            .as_array()
+            .expect("entries must be an array")
+            .clone();
+        reversed_entries.reverse();
+        payload["entries"] = serde_json::Value::Array(reversed_entries);
+
+        let decoded = decode_checkpoint(payload.to_string().as_str(), DecodeMode::Strict)
+            .expect("strict decode should canonicalize entry order");
+        let node_ids: Vec<usize> = decoded.entries.iter().map(|entry| entry.node_id).collect();
+        assert_eq!(node_ids, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn hardened_decode_canonicalizes_entry_order() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 4,
+                value: 4.0,
+                grad: None,
+            },
+            SnapshotEntry {
+                node_id: 3,
+                value: 3.0,
+                grad: Some(0.5),
+            },
+        ];
+        let encoded = encode_checkpoint(&entries, CheckpointMode::Hardened)
+            .expect("hardened encode should work");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&encoded).expect("valid encoded checkpoint");
+        let mut reversed_entries = payload["entries"]
+            .as_array()
+            .expect("entries must be an array")
+            .clone();
+        reversed_entries.reverse();
+        payload["entries"] = serde_json::Value::Array(reversed_entries);
+
+        let decoded = decode_checkpoint(payload.to_string().as_str(), DecodeMode::Hardened)
+            .expect("hardened decode should canonicalize entry order");
+        let node_ids: Vec<usize> = decoded.entries.iter().map(|entry| entry.node_id).collect();
+        assert_eq!(node_ids, vec![3, 4]);
+    }
+
+    #[test]
+    fn strict_unknown_field_fail_closed() {
+        let payload = json!({
+            "schema_version": 1,
+            "mode": "strict",
+            "entries": [],
+            "source_hash": "det64:0000000000000000",
+            "extra": "boom"
+        })
+        .to_string();
+
+        let err = decode_checkpoint(&payload, DecodeMode::Strict).expect_err("must fail");
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn strict_unknown_field_diagnostic_snapshot() {
+        // Companion to hardened_malformed_payload_diagnostic_snapshot:
+        // pin the EXACT strict-mode unknown-field diagnostic for the
+        // same {extra: "boom"} fixture used by
+        // strict_unknown_field_fail_closed. Strict mode flows the
+        // payload through serde with deny_unknown_fields, so the
+        // wording is determined by serde — a serde upgrade or
+        // deserializer swap could reword the diagnostic without
+        // breaking the contains() substring check upstream.
+        // Tracked under frankentorch-it5r.
+        let payload = json!({
+            "schema_version": 1,
+            "mode": "strict",
+            "entries": [],
+            "source_hash": "det64:0000000000000000",
+            "extra": "boom"
+        })
+        .to_string();
+        let err = decode_checkpoint(&payload, DecodeMode::Strict).expect_err("must fail");
+        insta::assert_snapshot!("strict_unknown_field_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn hardened_malformed_payload_returns_bounded_diagnostic() {
+        let err = decode_checkpoint("{ not json", DecodeMode::Hardened).expect_err("must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("invalid json"));
+        assert!(msg.len() < 320);
+    }
+
+    #[test]
+    fn hardened_malformed_payload_diagnostic_snapshot() {
+        // Golden snapshot of the EXACT diagnostic for a fixed
+        // malformed input. The companion bounded-length contract
+        // (hardened_malformed_payload_returns_bounded_diagnostic)
+        // pins the < 320-char budget; this snapshot pins the
+        // wording. Downstream UIs and log scrapers may pattern-match
+        // on this diagnostic, so any change must go through snapshot
+        // review. Tracked under frankentorch-mkgv.
+        let err = decode_checkpoint("{ not json", DecodeMode::Hardened).expect_err("must fail");
+        insta::assert_snapshot!("hardened_malformed_payload_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn version_mismatch_is_fail_closed() {
+        let entries = vec![SnapshotEntry {
+            node_id: 0,
+            value: 2.0,
+            grad: Some(1.0),
+        }];
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&encoded).expect("valid encoded checkpoint");
+        payload["schema_version"] = json!(2);
+
+        let err = decode_checkpoint(payload.to_string().as_str(), DecodeMode::Strict)
+            .expect_err("version mismatch should fail");
+        assert!(err.to_string().contains("schema version mismatch"));
+    }
+
+    #[test]
+    fn version_mismatch_diagnostic_snapshot() {
+        // Companion to the existing version_mismatch_is_fail_closed
+        // substring test. Pin the EXACT diagnostic — downstream
+        // loaders may pattern-match on the wording (offering
+        // 'upgrade to schema vN' guidance), and a wording change
+        // would ship silently if only the contains() check were
+        // present. Tracked under frankentorch-yfpo.
+        let entries = vec![SnapshotEntry {
+            node_id: 0,
+            value: 2.0,
+            grad: Some(1.0),
+        }];
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&encoded).expect("valid encoded checkpoint");
+        payload["schema_version"] = json!(2);
+        let err = decode_checkpoint(payload.to_string().as_str(), DecodeMode::Strict)
+            .expect_err("version mismatch should fail");
+        insta::assert_snapshot!("version_mismatch_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn checksum_mismatch_is_fail_closed() {
+        let entries = vec![SnapshotEntry {
+            node_id: 0,
+            value: 2.0,
+            grad: Some(1.0),
+        }];
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&encoded).expect("valid encoded checkpoint");
+        payload["source_hash"] = json!("det64:deadbeefdeadbeef");
+
+        let err = decode_checkpoint(payload.to_string().as_str(), DecodeMode::Strict)
+            .expect_err("checksum mismatch should fail");
+        assert!(err.to_string().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn encode_checkpoint_rejects_non_finite_value() {
+        let entries = vec![SnapshotEntry {
+            node_id: 9,
+            value: f64::NAN,
+            grad: Some(1.0),
+        }];
+
+        let err = encode_checkpoint(&entries, CheckpointMode::Strict)
+            .expect_err("non-finite checkpoint value must fail before JSON encoding");
+
+        assert!(matches!(err, SerializeError::IncompatiblePayload { .. }));
+        assert!(err.to_string().contains("field=value"));
+        assert!(err.to_string().contains("node_id=9"));
+    }
+
+    #[test]
+    fn encode_checkpoint_rejects_non_finite_grad() {
+        let entries = vec![SnapshotEntry {
+            node_id: 10,
+            value: 1.0,
+            grad: Some(f64::INFINITY),
+        }];
+
+        let err = encode_checkpoint(&entries, CheckpointMode::Hardened)
+            .expect_err("non-finite checkpoint grad must fail before JSON encoding");
+
+        assert!(matches!(err, SerializeError::IncompatiblePayload { .. }));
+        assert!(err.to_string().contains("field=grad"));
+        assert!(err.to_string().contains("node_id=10"));
+    }
+
+    #[test]
+    fn strict_oversized_payload_is_fail_closed() {
+        let payload = "x".repeat(super::MAX_CHECKPOINT_PAYLOAD_BYTES + 1);
+        let err = decode_checkpoint(payload.as_str(), DecodeMode::Strict)
+            .expect_err("oversized payload must fail");
+        assert!(matches!(err, SerializeError::IncompatiblePayload { .. }));
+        assert!(err.to_string().contains("exceeds max bytes"));
+    }
+
+    #[test]
+    fn hardened_oversized_payload_is_fail_closed() {
+        let payload = "x".repeat(super::MAX_CHECKPOINT_PAYLOAD_BYTES + 1);
+        let err = decode_checkpoint(payload.as_str(), DecodeMode::Hardened)
+            .expect_err("oversized payload must fail");
+        assert!(matches!(err, SerializeError::IncompatiblePayload { .. }));
+        assert!(err.to_string().contains("exceeds max bytes"));
+    }
+
+    #[test]
+    fn raptorq_sidecar_rejects_repair_symbols_above_max() {
+        // Closes bead frankentorch-6q4m: passing usize::MAX or any
+        // value above MAX_RAPTORQ_REPAIR_SYMBOLS used to flow into
+        // asupersync's emit_repair which preallocates
+        // Vec::with_capacity(count) (potential OOM) and uses
+        // u32::try_from(i).expect(...) inside the loop (panic for
+        // i > u32::MAX). Now generate_raptorq_sidecar fails closed
+        // with IncompatiblePayload before any allocation happens.
+        let entries = vec![SnapshotEntry {
+            node_id: 0,
+            value: 1.0,
+            grad: None,
+        }];
+        let payload = encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode");
+
+        // Just above the bound.
+        let err = super::generate_raptorq_sidecar(&payload, super::MAX_RAPTORQ_REPAIR_SYMBOLS + 1)
+            .expect_err("repair_symbols just above max must be rejected");
+        assert!(
+            matches!(err, super::SerializeError::IncompatiblePayload { .. }),
+            "expected IncompatiblePayload, got {err:?}"
+        );
+
+        // u32::MAX + 1 (the symbolic asupersync u32::try_from boundary).
+        let u32_overflow: usize = (u32::MAX as usize).saturating_add(1);
+        if u32_overflow > super::MAX_RAPTORQ_REPAIR_SYMBOLS {
+            let err = super::generate_raptorq_sidecar(&payload, u32_overflow)
+                .expect_err("u32::MAX + 1 must be rejected");
+            assert!(matches!(
+                err,
+                super::SerializeError::IncompatiblePayload { .. }
+            ));
+        }
+
+        // usize::MAX — the worst-case OOM trigger.
+        let err = super::generate_raptorq_sidecar(&payload, usize::MAX)
+            .expect_err("usize::MAX must be rejected");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains(&format!("{}", super::MAX_RAPTORQ_REPAIR_SYMBOLS)),
+            "rejection message should mention the cap, got {msg}"
+        );
+
+        // Boundary: exactly MAX is accepted (sanity that we didn't
+        // tighten beyond what existing callers can use).
+        let _result = super::generate_raptorq_sidecar(&payload, super::MAX_RAPTORQ_REPAIR_SYMBOLS);
+        // We don't assert success because the encoder might still
+        // refuse for unrelated reasons on tiny payloads, but it
+        // must not be an IncompatiblePayload(over-cap) error.
+        if let Err(super::SerializeError::IncompatiblePayload { reason }) = &_result {
+            assert!(
+                !reason.contains("exceeds max"),
+                "MAX value should not be rejected by the cap itself, got: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_generation_and_decode_proof_are_available() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 0,
+                value: 2.0,
+                grad: Some(1.0),
+            },
+            SnapshotEntry {
+                node_id: 1,
+                value: 3.0,
+                grad: Some(2.0),
+            },
+        ];
+        let payload =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+
+        let (sidecar, proof) =
+            generate_sidecar_with_retry(&payload, 4).expect("sidecar generation should succeed");
+
+        assert!(sidecar.repair_symbol_count >= 1);
+        assert!(sidecar.constraints_symbol_count >= 1);
+        assert!(proof.proof_hash > 0);
+        assert_eq!(proof.recovered_bytes, payload.len());
+    }
+
+    #[test]
+    fn decode_proof_hash_is_deterministic() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 0,
+                value: 2.0,
+                grad: Some(1.0),
+            },
+            SnapshotEntry {
+                node_id: 1,
+                value: 3.0,
+                grad: Some(2.0),
+            },
+        ];
+        let payload =
+            encode_checkpoint(&entries, CheckpointMode::Strict).expect("strict encode should work");
+
+        let (_, proof_a) =
+            generate_sidecar_with_retry(&payload, 4).expect("first sidecar generation should work");
+        let (_, proof_b) = generate_sidecar_with_retry(&payload, 4)
+            .expect("second sidecar generation should work");
+
+        assert_eq!(proof_a.proof_hash, proof_b.proof_hash);
+    }
+
+    #[derive(Debug)]
+    struct TestProtoField {
+        number: u32,
+        value: TestProtoValue,
+    }
+
+    #[derive(Debug)]
+    enum TestProtoValue {
+        Varint(u64),
+        Fixed32(u32),
+        Fixed64(u64),
+        Bytes(Vec<u8>),
+    }
+
+    fn read_test_varint(data: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0_u64;
+        let mut shift = 0_u32;
+        loop {
+            let byte = *data.get(*pos).expect("truncated varint");
+            *pos += 1;
+            result |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+            assert!(shift < 64, "varint overflow");
+        }
+    }
+
+    fn read_test_bytes<const N: usize>(data: &[u8], pos: &mut usize) -> [u8; N] {
+        let end = pos.checked_add(N).expect("test fixed-width overflow");
+        let bytes: [u8; N] = data
+            .get(*pos..end)
+            .expect("truncated fixed-width field")
+            .try_into()
+            .expect("fixed-width slice length");
+        *pos = end;
+        bytes
+    }
+
+    fn parse_test_proto(data: &[u8]) -> Vec<TestProtoField> {
+        parse_test_proto_result(data).expect("test protobuf should parse")
+    }
+
+    fn parse_test_proto_result(data: &[u8]) -> Result<Vec<TestProtoField>, String> {
+        let mut pos = 0_usize;
+        let mut fields = Vec::new();
+        while pos < data.len() {
+            let key = read_test_varint(data, &mut pos);
+            let number = u32::try_from(key >> 3).expect("field number fits u32");
+            let wire_type = key & 0x07;
+            let value = match wire_type {
+                0 => TestProtoValue::Varint(read_test_varint(data, &mut pos)),
+                1 => TestProtoValue::Fixed64(u64::from_le_bytes(read_test_bytes(data, &mut pos))),
+                2 => {
+                    let len = usize::try_from(read_test_varint(data, &mut pos))
+                        .expect("length fits usize");
+                    let end = pos.checked_add(len).expect("length overflow");
+                    let bytes = data.get(pos..end).expect("truncated bytes field").to_vec();
+                    pos = end;
+                    TestProtoValue::Bytes(bytes)
+                }
+                5 => TestProtoValue::Fixed32(u32::from_le_bytes(read_test_bytes(data, &mut pos))),
+                other => return Err(format!("unsupported wire type {other}")),
+            };
+            fields.push(TestProtoField { number, value });
+        }
+        Ok(fields)
+    }
+
+    fn proto_varints(fields: &[TestProtoField], number: u32) -> Vec<u64> {
+        fields
+            .iter()
+            .filter_map(|field| match (&field.value, field.number == number) {
+                (TestProtoValue::Varint(value), true) => Some(*value),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn proto_strings(fields: &[TestProtoField], number: u32) -> Vec<String> {
+        fields
+            .iter()
+            .filter_map(|field| match (&field.value, field.number == number) {
+                (TestProtoValue::Bytes(value), true) => {
+                    Some(String::from_utf8(value.clone()).expect("utf8 string field"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn proto_messages(fields: &[TestProtoField], number: u32) -> Vec<Vec<u8>> {
+        fields
+            .iter()
+            .filter_map(|field| match (&field.value, field.number == number) {
+                (TestProtoValue::Bytes(value), true) => Some(value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn proto_f64s(fields: &[TestProtoField], number: u32) -> Vec<f64> {
+        fields
+            .iter()
+            .filter_map(|field| match (&field.value, field.number == number) {
+                (TestProtoValue::Fixed64(value), true) => {
+                    Some(f64::from_le_bytes(value.to_le_bytes()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn proto_f32s(fields: &[TestProtoField], number: u32) -> Vec<f32> {
+        fields
+            .iter()
+            .filter_map(|field| match (&field.value, field.number == number) {
+                (TestProtoValue::Fixed32(value), true) => {
+                    Some(f32::from_le_bytes(value.to_le_bytes()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn value_info_shape(value_info: &[u8]) -> (String, u64, Vec<String>) {
+        let value_fields = parse_test_proto(value_info);
+        let name = proto_strings(&value_fields, 1)
+            .into_iter()
+            .next()
+            .expect("value info name");
+        let type_proto = proto_messages(&value_fields, 2)
+            .into_iter()
+            .next()
+            .expect("value info type");
+        let type_fields = parse_test_proto(&type_proto);
+        let tensor_type = proto_messages(&type_fields, 1)
+            .into_iter()
+            .next()
+            .expect("tensor type");
+        let tensor_fields = parse_test_proto(&tensor_type);
+        let elem_type = proto_varints(&tensor_fields, 1)
+            .into_iter()
+            .next()
+            .expect("elem type");
+        let shape = proto_messages(&tensor_fields, 2)
+            .into_iter()
+            .next()
+            .expect("tensor shape");
+        let shape_fields = parse_test_proto(&shape);
+        let dims = proto_messages(&shape_fields, 1)
+            .into_iter()
+            .map(|dim| {
+                let fields = parse_test_proto(&dim);
+                if let Some(value) = proto_varints(&fields, 1).into_iter().next() {
+                    value.to_string()
+                } else {
+                    proto_strings(&fields, 2)
+                        .into_iter()
+                        .next()
+                        .expect("dim value or param")
+                }
+            })
+            .collect();
+        (name, elem_type, dims)
+    }
+
+    #[test]
+    fn linear_onnx_export_encodes_valid_graph_proto() {
+        use ft_core::{DenseTensor, Device};
+
+        let weight = DenseTensor::from_contiguous_values(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            vec![2, 3],
+            Device::Cpu,
+        )
+        .expect("weight tensor");
+        let bias = DenseTensor::from_contiguous_values(vec![0.5, -0.25], vec![2], Device::Cpu)
+            .expect("bias tensor");
+        let config =
+            super::OnnxLinearExportConfig::new("linear_graph", "input", "output", "linear.weight");
+        let encoded = super::export_linear_onnx_to_bytes(&config, &weight, Some(&bias))
+            .expect("linear ONNX export should succeed");
+
+        let model = parse_test_proto(&encoded);
+        assert_eq!(
+            proto_varints(&model, 1),
+            vec![super::ONNX_IR_VERSION as u64]
+        );
+        assert_eq!(proto_strings(&model, 2), vec!["frankentorch".to_string()]);
+
+        let opset = proto_messages(&model, 8)
+            .into_iter()
+            .next()
+            .expect("opset import");
+        assert_eq!(
+            proto_varints(&parse_test_proto(&opset), 2),
+            vec![super::ONNX_DEFAULT_OPSET_VERSION as u64]
+        );
+
+        let graph = proto_messages(&model, 7).into_iter().next().expect("graph");
+        let graph_fields = parse_test_proto(&graph);
+        assert_eq!(
+            proto_strings(&graph_fields, 2),
+            vec!["linear_graph".to_string()]
+        );
+
+        let node_ops: Vec<String> = proto_messages(&graph_fields, 1)
+            .iter()
+            .map(|node| {
+                proto_strings(&parse_test_proto(node), 4)
+                    .into_iter()
+                    .next()
+                    .expect("node op_type")
+            })
+            .collect();
+        assert_eq!(node_ops, vec!["MatMul".to_string(), "Add".to_string()]);
+
+        let initializers = proto_messages(&graph_fields, 5);
+        assert_eq!(initializers.len(), 2);
+        let weight_fields = parse_test_proto(&initializers[0]);
+        assert_eq!(
+            proto_strings(&weight_fields, 8),
+            vec!["linear.weight".to_string()]
+        );
+        assert_eq!(proto_varints(&weight_fields, 1), vec![3, 2]);
+        assert_eq!(proto_varints(&weight_fields, 2), vec![11]);
+        assert_eq!(
+            proto_f64s(&weight_fields, 10),
+            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
+
+        let bias_fields = parse_test_proto(&initializers[1]);
+        assert_eq!(proto_strings(&bias_fields, 8), vec!["bias".to_string()]);
+        assert_eq!(proto_varints(&bias_fields, 1), vec![2]);
+        assert_eq!(proto_f64s(&bias_fields, 10), vec![0.5, -0.25]);
+
+        let inputs = proto_messages(&graph_fields, 11);
+        let outputs = proto_messages(&graph_fields, 12);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            value_info_shape(&inputs[0]),
+            (
+                "input".to_string(),
+                11,
+                vec!["batch".to_string(), "3".to_string()]
+            )
+        );
+        assert_eq!(
+            value_info_shape(&outputs[0]),
+            (
+                "output".to_string(),
+                11,
+                vec!["batch".to_string(), "2".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn linear_onnx_export_supports_f32_fixed_batch_without_bias() {
+        use ft_core::{DenseTensor, Device, TensorMeta};
+
+        let meta = TensorMeta::from_shape(vec![1, 2], super::DType::F32, Device::Cpu);
+        let weight = DenseTensor::from_storage_f32(meta, vec![0.25, -0.5]).expect("weight tensor");
+        let mut config = super::OnnxLinearExportConfig::new("linear_no_bias", "x", "y", "w");
+        config.bias_name = None;
+        config.batch_size = Some(4);
+
+        let encoded = super::export_linear_onnx_to_bytes(&config, &weight, None)
+            .expect("linear ONNX export should succeed");
+        let model = parse_test_proto(&encoded);
+        let graph = proto_messages(&model, 7).into_iter().next().expect("graph");
+        let graph_fields = parse_test_proto(&graph);
+        let node_ops: Vec<String> = proto_messages(&graph_fields, 1)
+            .iter()
+            .map(|node| {
+                proto_strings(&parse_test_proto(node), 4)
+                    .into_iter()
+                    .next()
+                    .expect("node op_type")
+            })
+            .collect();
+        assert_eq!(node_ops, vec!["MatMul".to_string(), "Identity".to_string()]);
+
+        let weight_fields = parse_test_proto(&proto_messages(&graph_fields, 5)[0]);
+        assert_eq!(proto_varints(&weight_fields, 1), vec![2, 1]);
+        assert_eq!(proto_varints(&weight_fields, 2), vec![1]);
+        assert_eq!(proto_f32s(&weight_fields, 4), vec![0.25, -0.5]);
+
+        let input = proto_messages(&graph_fields, 11)
+            .into_iter()
+            .next()
+            .expect("input value info");
+        assert_eq!(
+            value_info_shape(&input),
+            ("x".to_string(), 1, vec!["4".to_string(), "2".to_string()])
+        );
+    }
+
+    #[test]
+    fn linear_onnx_export_rejects_bad_bias_shape() {
+        use ft_core::{DenseTensor, Device};
+
+        let weight = DenseTensor::from_contiguous_values(vec![1.0, 2.0], vec![1, 2], Device::Cpu)
+            .expect("weight tensor");
+        let bias = DenseTensor::from_contiguous_values(vec![0.0, 1.0], vec![2], Device::Cpu)
+            .expect("bias tensor");
+        let config = super::OnnxLinearExportConfig::new("linear", "x", "y", "w");
+        let err = super::export_linear_onnx_to_bytes(&config, &weight, Some(&bias))
+            .expect_err("bias shape must be rejected");
+        assert!(err.to_string().contains("bias shape"));
+    }
+
+    #[test]
+    fn legacy_snapshot_wrappers_round_trip() {
+        let entries = vec![SnapshotEntry {
+            node_id: 0,
+            value: 2.0,
+            grad: Some(1.0),
+        }];
+
+        let encoded = encode_snapshot(&entries).expect("strict encode should work");
+        let decoded = decode_snapshot(&encoded).expect("legacy wrapper decode should work");
+        assert_eq!(decoded, entries);
+    }
+
+    #[test]
+    fn checkpoint_hash_is_order_invariant_with_duplicate_node_ids() {
+        let entries_a = vec![
+            SnapshotEntry {
+                node_id: 1,
+                value: 2.0,
+                grad: Some(1.0),
+            },
+            SnapshotEntry {
+                node_id: 1,
+                value: -3.0,
+                grad: None,
+            },
+            SnapshotEntry {
+                node_id: 2,
+                value: 4.0,
+                grad: Some(0.0),
+            },
+        ];
+        let entries_b = vec![
+            entries_a[1].clone(),
+            entries_a[0].clone(),
+            entries_a[2].clone(),
+        ];
+
+        let encoded_a = encode_checkpoint(entries_a.as_slice(), CheckpointMode::Strict)
+            .expect("strict encode should work");
+        let encoded_b = encode_checkpoint(entries_b.as_slice(), CheckpointMode::Strict)
+            .expect("strict encode should work");
+
+        assert_eq!(encoded_a, encoded_b);
+    }
+
+    proptest! {
+        #[test]
+        fn prop_checkpoint_roundtrip_preserves_sorted_entries(
+            entries in prop::collection::vec(snapshot_entry_strategy(), 1..16),
+        ) {
+            let encoded = encode_checkpoint(entries.as_slice(), CheckpointMode::Strict)
+                .expect("strict encode should work");
+            let decoded =
+                decode_checkpoint(encoded.as_str(), DecodeMode::Strict).expect("decode must succeed");
+            let expected = normalize_entries(entries.as_slice());
+
+            prop_assert_eq!(&decoded.entries, &expected);
+
+            let seed = det_seed(&[
+                entries.len() as u64,
+                snapshot_digest(entries.as_slice()),
+            ]);
+            let log = build_property_log(
+                "prop_checkpoint_roundtrip_preserves_sorted_entries",
+                "strict",
+                seed,
+                snapshot_digest(entries.as_slice()),
+                snapshot_digest(decoded.entries.as_slice()),
+                "checkpoint_roundtrip_sorted_contract_ok",
+            );
+            assert_log_contract(&log);
+        }
+
+        #[test]
+        fn prop_checkpoint_hash_is_order_invariant_for_unique_node_ids(
+            rows in prop::collection::btree_map(
+                0usize..128usize,
+                (-1_000.0f64..1_000.0f64, proptest::option::of(-1_000.0f64..1_000.0f64)),
+                1..16
+            )
+        ) {
+            let sorted_entries = rows
+                .iter()
+                .map(|(node_id, (value, grad))| SnapshotEntry {
+                    node_id: *node_id,
+                    value: *value,
+                    grad: *grad,
+                })
+                .collect::<Vec<_>>();
+            let mut reversed_entries = sorted_entries.clone();
+            reversed_entries.reverse();
+
+            let encoded_a = encode_checkpoint(sorted_entries.as_slice(), CheckpointMode::Strict)
+                .expect("strict encode should work");
+            let encoded_b = encode_checkpoint(reversed_entries.as_slice(), CheckpointMode::Strict)
+                .expect("strict encode should work");
+
+            prop_assert_eq!(encoded_a, encoded_b);
+
+            let seed = det_seed(&[
+                sorted_entries.len() as u64,
+                snapshot_digest(sorted_entries.as_slice()),
+            ]);
+            let log = build_property_log(
+                "prop_checkpoint_hash_is_order_invariant_for_unique_node_ids",
+                "strict",
+                seed,
+                snapshot_digest(sorted_entries.as_slice()),
+                snapshot_digest(reversed_entries.as_slice()),
+                "checkpoint_hash_order_invariant_ok",
+            );
+            assert_log_contract(&log);
+        }
+
+        #[test]
+        fn prop_strict_unknown_field_remains_fail_closed(
+            unknown_field in "[a-z][a-z0-9_]{2,12}",
+            value in 0u64..10_000u64,
+        ) {
+            prop_assume!(
+                unknown_field != "schema_version"
+                    && unknown_field != "mode"
+                    && unknown_field != "entries"
+                    && unknown_field != "source_hash"
+            );
+
+            let entries = vec![
+                SnapshotEntry {
+                    node_id: 0,
+                    value: value as f64,
+                    grad: Some(1.0),
+                },
+                SnapshotEntry {
+                    node_id: 1,
+                    value: 2.0,
+                    grad: None,
+                },
+            ];
+            let encoded = encode_checkpoint(entries.as_slice(), CheckpointMode::Strict)
+                .expect("strict encode should work");
+            let mut payload: serde_json::Value =
+                serde_json::from_str(encoded.as_str()).expect("checkpoint payload should parse");
+            payload[unknown_field.as_str()] = json!(value);
+
+            let result = decode_checkpoint(payload.to_string().as_str(), DecodeMode::Strict);
+            prop_assert!(result.is_err());
+            let msg = result.expect_err("strict decode should fail").to_string();
+            prop_assert!(msg.contains("unknown field"));
+
+            let seed = det_seed(&[value, unknown_field.len() as u64]);
+            let log = build_property_log(
+                "prop_strict_unknown_field_remains_fail_closed",
+                "strict",
+                seed,
+                value,
+                value,
+                "strict_unknown_field_fail_closed",
+            );
+            assert_log_contract(&log);
+        }
+
+        #[test]
+        fn prop_hardened_malformed_diagnostics_are_bounded(
+            payload_suffix in ".{0,128}"
+        ) {
+            let malformed = format!("{{ malformed {}", payload_suffix);
+            let err = decode_checkpoint(malformed.as_str(), DecodeMode::Hardened)
+                .expect_err("malformed payload must fail");
+            let msg = err.to_string();
+            prop_assert!(msg.contains("invalid json"));
+            prop_assert!(msg.len() < 320);
+
+            let seed = det_seed(&[payload_suffix.len() as u64]);
+            let log = build_property_log(
+                "prop_hardened_malformed_diagnostics_are_bounded",
+                "hardened",
+                seed,
+                payload_suffix.len() as u64,
+                msg.len() as u64,
+                "hardened_malformed_diagnostic_bounded",
+            );
+            assert_log_contract(&log);
+        }
+
+        #[test]
+        fn prop_raptorq_decode_proof_hash_stays_deterministic(
+            rows in prop::collection::btree_map(
+                0usize..64usize,
+                (-500.0f64..500.0f64, proptest::option::of(-500.0f64..500.0f64)),
+                1..8
+            ),
+            repair_symbols in 1usize..8usize,
+        ) {
+            let entries = rows
+                .iter()
+                .map(|(node_id, (value, grad))| SnapshotEntry {
+                    node_id: *node_id,
+                    value: *value,
+                    grad: *grad,
+                })
+                .collect::<Vec<_>>();
+            let payload = encode_checkpoint(entries.as_slice(), CheckpointMode::Strict)
+                .expect("strict encode should work");
+
+            let first = generate_sidecar_with_retry(payload.as_str(), repair_symbols);
+            let second = generate_sidecar_with_retry(payload.as_str(), repair_symbols);
+
+            let (output_digest, reason_code) = match (&first, &second) {
+                (Ok((sidecar_a, proof_a)), Ok((_sidecar_b, proof_b))) => {
+                    prop_assert_eq!(proof_a.proof_hash, proof_b.proof_hash);
+                    prop_assert_eq!(&proof_a.source_hash, &proof_b.source_hash);
+                    prop_assert!(sidecar_a.repair_symbol_count >= 1);
+                    prop_assert_eq!(proof_a.recovered_bytes, payload.len());
+                    (proof_a.proof_hash, "raptorq_decode_proof_deterministic")
+                }
+                (Err(err_a), Err(err_b)) => {
+                    let a = err_a.to_string();
+                    let b = err_b.to_string();
+                    prop_assert_eq!(&a, &b);
+                    (
+                        det_seed(&[a.len() as u64, payload.len() as u64]),
+                        "raptorq_failure_deterministic",
+                    )
+                }
+                _ => {
+                    prop_assert!(
+                        false,
+                        "sidecar generation outcome must be deterministic for identical inputs"
+                    );
+                    (0, "raptorq_outcome_nondeterministic")
+                }
+            };
+
+            let seed = det_seed(&[
+                rows.len() as u64,
+                repair_symbols as u64,
+                snapshot_digest(entries.as_slice()),
+            ]);
+            let log = build_property_log(
+                "prop_raptorq_decode_proof_hash_stays_deterministic",
+                "strict",
+                seed,
+                snapshot_digest(entries.as_slice()),
+                output_digest,
+                reason_code,
+            );
+            assert_log_contract(&log);
+        }
+    }
+
+    // ── bd-437p: hardened encode/decode and boundary cases ──
+
+    #[test]
+    fn encode_checkpoint_hardened_mode() {
+        let entries = vec![
+            SnapshotEntry {
+                node_id: 0,
+                value: 1.0,
+                grad: Some(0.5),
+            },
+            SnapshotEntry {
+                node_id: 1,
+                value: 2.0,
+                grad: None,
+            },
+        ];
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Hardened).expect("hardened encode");
+        assert!(encoded.contains("\"mode\":\"hardened\""));
+    }
+
+    #[test]
+    fn decode_hardened_encoded_checkpoint_in_hardened_mode() {
+        let entries = vec![SnapshotEntry {
+            node_id: 0,
+            value: 42.0,
+            grad: Some(1.0),
+        }];
+        let encoded =
+            encode_checkpoint(&entries, CheckpointMode::Hardened).expect("hardened encode");
+        let decoded = decode_checkpoint(&encoded, DecodeMode::Hardened).expect("hardened decode");
+        assert_eq!(decoded.mode, CheckpointMode::Hardened);
+        assert_eq!(decoded.entries.len(), 1);
+        assert!((decoded.entries[0].value - 42.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hardened_decode_rejects_non_object_payload() {
+        let err = decode_checkpoint("[1, 2, 3]", DecodeMode::Hardened)
+            .expect_err("JSON array should fail hardened decode");
+        assert!(
+            matches!(err, SerializeError::IncompatiblePayload { .. }),
+            "expected IncompatiblePayload, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hardened_non_object_payload_diagnostic_snapshot() {
+        // Companion to hardened_malformed_payload_diagnostic_snapshot
+        // (frankentorch-mkgv) and strict_unknown_field_diagnostic_snapshot
+        // (frankentorch-it5r): pin the EXACT hardened diagnostic for
+        // a structurally-wrong payload (JSON array instead of an
+        // object). The existing matches!() check guarantees the error
+        // VARIANT but not the wording — a refactor of the hardened
+        // decoder's payload-shape check could silently reword without
+        // breaking the variant assertion. Tracked under frankentorch-cn68v.
+        let err = decode_checkpoint("[1, 2, 3]", DecodeMode::Hardened)
+            .expect_err("JSON array should fail hardened decode");
+        insta::assert_snapshot!("hardened_non_object_payload_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn hardened_decode_rejects_unknown_field() {
+        let payload = r#"{"schema_version":1,"mode":"strict","entries":[],"source_hash":"det64:0000000000000000","extra":1}"#;
+        let err = decode_checkpoint(payload, DecodeMode::Hardened)
+            .expect_err("unknown field should fail hardened decode");
+        let expected_fields = ["extra"];
+        assert!(
+            matches!(err, SerializeError::UnknownField { ref field } if expected_fields.contains(&field.as_str())),
+            "expected UnknownField 'extra', got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hardened_decode_provides_bounded_diagnostic_for_malformed_json() {
+        let err = decode_checkpoint("{not valid json!!!", DecodeMode::Hardened)
+            .expect_err("malformed JSON should fail");
+        assert!(
+            matches!(err, SerializeError::InvalidJson { .. }),
+            "expected InvalidJson, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn serialize_error_display_coverage() {
+        let cases: Vec<SerializeError> = vec![
+            SerializeError::InvalidJson {
+                diagnostic: "bad input".to_string(),
+            },
+            SerializeError::UnknownField {
+                field: "foo".to_string(),
+            },
+            SerializeError::VersionMismatch {
+                expected: 1,
+                found: 2,
+            },
+            SerializeError::ChecksumMismatch {
+                expected: "abc".to_string(),
+                found: "def".to_string(),
+            },
+            SerializeError::IncompatiblePayload {
+                reason: "test reason".to_string(),
+            },
+            SerializeError::RaptorQFailure {
+                reason: "test failure".to_string(),
+            },
+        ];
+        for err in &cases {
+            let msg = format!("{err}");
+            assert!(!msg.is_empty(), "Display should produce non-empty output");
+        }
+    }
+
+    // ── Tensor State Dict Save/Load Tests ──────────────────────────────
+
+    use super::{TensorIOError, load_state_dict, load_state_dict_from_bytes, save_state_dict};
+    use ft_core::{BFloat16, DType, DenseTensor, Device, Float16, TensorMeta};
+
+    fn make_f64_tensor(values: Vec<f64>, shape: Vec<usize>) -> DenseTensor {
+        DenseTensor::from_contiguous_values(values, shape, Device::Cpu).unwrap()
+    }
+
+    fn native_many_small_f64_payload(tensors: usize, width: usize) -> Vec<u8> {
+        let key_bytes = "layer.0000.weight".len();
+        let per_tensor_bytes = 8 + key_bytes + 8 + 8 + 1 + width * 8;
+        let mut data = Vec::with_capacity(4 + 4 + 8 + tensors * per_tensor_bytes);
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1_u32.to_le_bytes());
+        data.extend_from_slice(&(tensors as u64).to_le_bytes());
+
+        for tensor_idx in 0..tensors {
+            let key = format!("layer.{tensor_idx:04}.weight");
+            data.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            data.extend_from_slice(key.as_bytes());
+            data.extend_from_slice(&1_u64.to_le_bytes());
+            data.extend_from_slice(&(width as u64).to_le_bytes());
+            data.push(super::FT_DTYPE_TAG_F64);
+
+            for value_idx in 0..width {
+                let value = (tensor_idx * width + value_idx) as f64;
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+
+        data
+    }
+
+    fn native_decode_summary(state_dict: &BTreeMap<String, DenseTensor>) -> String {
+        use std::fmt::Write as _;
+
+        let mut summary = String::new();
+        writeln!(&mut summary, "native_state_dict=ft_serialize_decode_pass19").unwrap();
+        writeln!(&mut summary, "tensor_count={}", state_dict.len()).unwrap();
+        for (key, tensor) in state_dict {
+            let values = tensor.contiguous_values().unwrap();
+            writeln!(
+                &mut summary,
+                "key={key} dtype={:?} shape={:?} values={values:?}",
+                tensor.meta().dtype(),
+                tensor.meta().shape()
+            )
+            .unwrap();
+        }
+        summary
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(&mut out, "{byte:02x}").unwrap();
+        }
+        out
+    }
+
+    fn f32_tensor_from_bits(bits: &[u32], shape: Vec<usize>) -> DenseTensor {
+        let values = bits
+            .iter()
+            .map(|bits| f32::from_bits(*bits))
+            .collect::<Vec<_>>();
+        DenseTensor::from_contiguous_values_f32(values, shape, Device::Cpu).unwrap()
+    }
+
+    fn f64_tensor_from_bits(bits: &[u64], shape: Vec<usize>) -> DenseTensor {
+        let values = bits
+            .iter()
+            .map(|bits| f64::from_bits(*bits))
+            .collect::<Vec<_>>();
+        DenseTensor::from_contiguous_values(values, shape, Device::Cpu).unwrap()
+    }
+
+    fn native_f32_save_bulk_summary(state_dict: &BTreeMap<String, DenseTensor>) -> String {
+        use std::fmt::Write as _;
+
+        let encoded = super::encode_state_dict_to_bytes(state_dict).unwrap();
+        let mut summary = String::new();
+        writeln!(
+            &mut summary,
+            "native_state_dict=ft_serialize_f32_save_bulk_pass26"
+        )
+        .unwrap();
+        writeln!(&mut summary, "total_len={}", encoded.len()).unwrap();
+        writeln!(&mut summary, "encoded_hex={}", hex_lower(&encoded)).unwrap();
+        for (key, tensor) in state_dict {
+            let values = tensor.contiguous_values_f32().unwrap();
+            let bits = values
+                .iter()
+                .map(|value| format!("{:08x}", value.to_bits()))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                &mut summary,
+                "key={key} dtype={:?} shape={:?} bits={bits}",
+                tensor.meta().dtype(),
+                tensor.meta().shape()
+            )
+            .unwrap();
+        }
+        summary
+    }
+
+    fn native_f64_save_bulk_summary(state_dict: &BTreeMap<String, DenseTensor>) -> String {
+        use std::fmt::Write as _;
+
+        let encoded = super::encode_state_dict_to_bytes(state_dict).unwrap();
+        let mut summary = String::new();
+        writeln!(
+            &mut summary,
+            "native_state_dict=ft_serialize_f64_save_bulk_frankentorch-kgs4-37"
+        )
+        .unwrap();
+        writeln!(&mut summary, "total_len={}", encoded.len()).unwrap();
+        writeln!(&mut summary, "encoded_hex={}", hex_lower(&encoded)).unwrap();
+        for (key, tensor) in state_dict {
+            let values = tensor.contiguous_values().unwrap();
+            let bits = values
+                .iter()
+                .map(|value| format!("{:016x}", value.to_bits()))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                &mut summary,
+                "key={key} dtype={:?} shape={:?} bits={bits}",
+                tensor.meta().dtype(),
+                tensor.meta().shape()
+            )
+            .unwrap();
+        }
+        summary
+    }
+
+    fn native_f16_bf16_save_bulk_summary(state_dict: &BTreeMap<String, DenseTensor>) -> String {
+        use std::fmt::Write as _;
+
+        let encoded = super::encode_state_dict_to_bytes(state_dict).unwrap();
+        let mut summary = String::new();
+        writeln!(
+            &mut summary,
+            "native_state_dict=ft_serialize_f16_bf16_save_chunk_buffer_frankentorch-kgs4-43"
+        )
+        .unwrap();
+        writeln!(&mut summary, "total_len={}", encoded.len()).unwrap();
+        writeln!(&mut summary, "encoded_hex={}", hex_lower(&encoded)).unwrap();
+        for (key, tensor) in state_dict {
+            let bits = match tensor.meta().dtype() {
+                DType::F16 => tensor
+                    .typed_storage()
+                    .as_f16()
+                    .unwrap()
+                    .iter()
+                    .map(|value| format!("{:04x}", value.to_bits()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                DType::BF16 => tensor
+                    .typed_storage()
+                    .as_bf16()
+                    .unwrap()
+                    .iter()
+                    .map(|value| format!("{:04x}", value.to_bits()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                other => format!("unexpected-{other:?}"),
+            };
+            writeln!(
+                &mut summary,
+                "key={key} dtype={:?} shape={:?} bits={bits}",
+                tensor.meta().dtype(),
+                tensor.meta().shape()
+            )
+            .unwrap();
+        }
+        summary
+    }
+
+    fn test_temp_path(basename: &str) -> std::path::PathBuf {
+        let thread_id = format!("{:?}", std::thread::current().id());
+        let thread_id_sanitized: String = thread_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        std::env::temp_dir().join(format!(
+            "{}_{}_{}",
+            basename,
+            std::process::id(),
+            thread_id_sanitized,
+        ))
+    }
+
+    #[test]
+    fn temp_file_helper_scopes_paths_by_thread() {
+        let main_path = test_temp_path("ft_test_save_single");
+        let worker_path = std::thread::spawn(|| test_temp_path("ft_test_save_single"))
+            .join()
+            .expect("worker should return path");
+
+        assert_ne!(
+            main_path, worker_path,
+            "same-basename temp paths must not collide across test threads"
+        );
+    }
+
+    #[test]
+    fn save_load_single_tensor() {
+        let dir = test_temp_path("ft_test_save_single");
+        let _ = std::fs::remove_file(&dir);
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "weight".to_string(),
+            make_f64_tensor(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]),
+        );
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.contains_key("weight"));
+        let t = &loaded["weight"];
+        assert_eq!(t.meta().shape(), &[2, 2]);
+        assert_eq!(t.meta().dtype(), DType::F64);
+        assert_eq!(t.contiguous_values().unwrap(), &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn save_load_multiple_tensors() {
+        let dir = test_temp_path("ft_test_save_multi");
+        let _ = std::fs::remove_file(&dir);
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "layer1.weight".to_string(),
+            make_f64_tensor(vec![1.0, 2.0], vec![2]),
+        );
+        sd.insert(
+            "layer1.bias".to_string(),
+            make_f64_tensor(vec![0.5], vec![1]),
+        );
+        sd.insert(
+            "layer2.weight".to_string(),
+            make_f64_tensor(vec![3.0, 4.0, 5.0, 6.0], vec![2, 2]),
+        );
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded["layer1.weight"].contiguous_values().unwrap(),
+            &[1.0, 2.0]
+        );
+        assert_eq!(loaded["layer1.bias"].contiguous_values().unwrap(), &[0.5]);
+        assert_eq!(
+            loaded["layer2.weight"].contiguous_values().unwrap(),
+            &[3.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(loaded["layer2.weight"].meta().shape(), &[2, 2]);
+    }
+
+    #[test]
+    fn save_load_empty_state_dict() {
+        let dir = test_temp_path("ft_test_save_empty");
+        let _ = std::fs::remove_file(&dir);
+        let sd = BTreeMap::new();
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn save_load_scalar_tensor() {
+        let dir = test_temp_path("ft_test_save_scalar");
+        let _ = std::fs::remove_file(&dir);
+        let mut sd = BTreeMap::new();
+        sd.insert("lr".to_string(), make_f64_tensor(vec![0.001], vec![1]));
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert_eq!(loaded["lr"].contiguous_values().unwrap(), &[0.001]);
+    }
+
+    #[test]
+    fn save_load_f32_tensor() {
+        let dir = test_temp_path("ft_test_save_f32");
+        let _ = std::fs::remove_file(&dir);
+        let mut sd = BTreeMap::new();
+        let meta = TensorMeta::from_shape(vec![3], DType::F32, Device::Cpu);
+        let t = DenseTensor::from_storage_f32(meta, vec![1.0f32, 2.0, 3.0]).unwrap();
+        sd.insert("w".to_string(), t);
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert_eq!(loaded["w"].meta().dtype(), DType::F32);
+        assert_eq!(
+            loaded["w"].contiguous_values_f32().unwrap(),
+            &[1.0f32, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn save_load_f16_tensor() {
+        let mut sd = BTreeMap::new();
+        let vals: Vec<Float16> = vec![1.5f32, -2.0, 0.25]
+            .into_iter()
+            .map(Float16::from_f32)
+            .collect();
+        let meta = TensorMeta::from_shape(vec![3], DType::F16, Device::Cpu);
+        let tensor = DenseTensor::from_storage_f16(meta, vals.clone()).unwrap();
+        sd.insert("half".to_string(), tensor);
+
+        let bytes = super::encode_state_dict_to_bytes(&sd).unwrap();
+        let loaded = load_state_dict_from_bytes(&bytes).unwrap();
+
+        assert_eq!(loaded["half"].meta().dtype(), DType::F16);
+        assert_eq!(loaded["half"].meta().shape(), &[3]);
+        assert_eq!(
+            loaded["half"].typed_storage().as_f16().unwrap(),
+            vals.as_slice()
+        );
+    }
+
+    #[test]
+    fn native_format_round_trips_f16_scalar_with_empty_key() {
+        let mut sd = BTreeMap::new();
+        let value = Float16::from_f32(1.5);
+        let meta = TensorMeta::from_shape(vec![], DType::F16, Device::Cpu);
+        let tensor = DenseTensor::from_storage_f16(meta, vec![value]).unwrap();
+        sd.insert(String::new(), tensor);
+
+        let bytes = super::encode_state_dict_to_bytes(&sd).unwrap();
+        assert_eq!(
+            bytes.len() - 16,
+            19,
+            "regression input must stay below the old 21-byte tensor lower bound"
+        );
+
+        let loaded = load_state_dict_from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[""].meta().dtype(), DType::F16);
+        assert!(loaded[""].meta().shape().is_empty());
+        assert_eq!(loaded[""].typed_storage().as_f16().unwrap(), &[value]);
+    }
+
+    #[test]
+    fn native_decode_many_small_f64_golden_summary_matches_fixture() {
+        let payload = native_many_small_f64_payload(4, 4);
+        let loaded = load_state_dict_from_bytes(&payload).unwrap();
+        let summary = native_decode_summary(&loaded);
+        assert_eq!(
+            summary,
+            include_str!(
+                "../../../artifacts/optimization/golden_outputs/ft_serialize_decode_pass19.txt"
+            )
+        );
+    }
+
+    #[test]
+    fn native_format_width4_f64_preserves_raw_bits() {
+        let tensors = [
+            (
+                "bits_a",
+                [
+                    0x0000_0000_0000_0000_u64,
+                    0x8000_0000_0000_0000,
+                    0x0000_0000_0000_0001,
+                    0x7ff0_0000_0000_0000,
+                ],
+            ),
+            (
+                "bits_b",
+                [
+                    0xfff0_0000_0000_0000_u64,
+                    0x7ff8_0000_0000_0001,
+                    0x7ff0_0000_0000_0001,
+                    0x3ff0_0000_0000_0000,
+                ],
+            ),
+        ];
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1_u32.to_le_bytes());
+        data.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        for (key, bits) in tensors {
+            data.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            data.extend_from_slice(key.as_bytes());
+            data.extend_from_slice(&1_u64.to_le_bytes());
+            data.extend_from_slice(&4_u64.to_le_bytes());
+            data.push(super::FT_DTYPE_TAG_F64);
+            for value in bits {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+
+        let loaded = load_state_dict_from_bytes(&data).unwrap();
+        for (key, bits) in tensors {
+            let values = loaded[key].contiguous_values().unwrap();
+            let decoded_bits = values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>();
+            assert_eq!(decoded_bits, bits.to_vec());
+        }
+    }
+
+    #[test]
+    fn native_format_rejects_truncated_width4_f64_data() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1_u32.to_le_bytes());
+        data.extend_from_slice(&1_u64.to_le_bytes());
+        data.extend_from_slice(&1_u64.to_le_bytes());
+        data.push(b'w');
+        data.extend_from_slice(&1_u64.to_le_bytes());
+        data.extend_from_slice(&4_u64.to_le_bytes());
+        data.push(super::FT_DTYPE_TAG_F64);
+        data.extend_from_slice(&[0_u8; 31]);
+
+        let err = load_state_dict_from_bytes(&data).expect_err("truncated f64 payload must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("truncated f64 data"));
+    }
+
+    #[test]
+    fn save_load_bf16_tensor() {
+        let mut sd = BTreeMap::new();
+        let vals: Vec<BFloat16> = vec![1.5f32, -2.0, 0.25]
+            .into_iter()
+            .map(BFloat16::from_f32)
+            .collect();
+        let meta = TensorMeta::from_shape(vec![3], DType::BF16, Device::Cpu);
+        let tensor = DenseTensor::from_storage_bf16(meta, vals.clone()).unwrap();
+        sd.insert("bfloat".to_string(), tensor);
+
+        let bytes = super::encode_state_dict_to_bytes(&sd).unwrap();
+        let loaded = load_state_dict_from_bytes(&bytes).unwrap();
+
+        assert_eq!(loaded["bfloat"].meta().dtype(), DType::BF16);
+        assert_eq!(loaded["bfloat"].meta().shape(), &[3]);
+        assert_eq!(
+            loaded["bfloat"].typed_storage().as_bf16().unwrap(),
+            vals.as_slice()
+        );
+    }
+
+    #[test]
+    fn native_format_bulk_decode_preserves_exact_f32_bytes() {
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"FTSV");
+        expected.extend_from_slice(&1_u32.to_le_bytes());
+        expected.extend_from_slice(&1_u64.to_le_bytes());
+        expected.extend_from_slice(&1_u64.to_le_bytes());
+        expected.push(b'w');
+        expected.extend_from_slice(&1_u64.to_le_bytes());
+        expected.extend_from_slice(&2_u64.to_le_bytes());
+        expected.push(super::FT_DTYPE_TAG_F32);
+        expected.extend_from_slice(&1.0_f32.to_le_bytes());
+        expected.extend_from_slice(&(-2.5_f32).to_le_bytes());
+
+        let loaded = load_state_dict_from_bytes(&expected).unwrap();
+        assert_eq!(
+            super::native_state_dict_encoded_capacity(&loaded),
+            Some(expected.len())
+        );
+        let values = loaded["w"].contiguous_values_f32().unwrap();
+        assert_eq!(values, &[1.0, -2.5]);
+
+        let roundtrip = super::encode_state_dict_to_bytes(&loaded).unwrap();
+        assert_eq!(roundtrip, expected);
+    }
+
+    #[test]
+    fn native_format_f32_save_bulk_golden_summary_matches_fixture() {
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "z.edge".to_string(),
+            f32_tensor_from_bits(
+                &[
+                    0x0000_0000,
+                    0x8000_0000,
+                    0x0000_0001,
+                    0x7f80_0000,
+                    0xff80_0000,
+                    0x7fc0_0001,
+                    0x7f80_0001,
+                    0x3f80_0000,
+                ],
+                vec![8],
+            ),
+        );
+        sd.insert(
+            "a.norm".to_string(),
+            f32_tensor_from_bits(&[0xc020_0000, 0x3fa0_0000], vec![2]),
+        );
+
+        assert_eq!(
+            native_f32_save_bulk_summary(&sd),
+            include_str!(
+                "../../../artifacts/optimization/golden_outputs/ft_serialize_f32_save_bulk_pass26.txt"
+            )
+        );
+    }
+
+    #[test]
+    fn native_format_f64_save_bulk_golden_summary_matches_fixture() {
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "z.edge".to_string(),
+            f64_tensor_from_bits(
+                &[
+                    0x0000_0000_0000_0000,
+                    0x8000_0000_0000_0000,
+                    0x0000_0000_0000_0001,
+                    0x7ff0_0000_0000_0000,
+                    0xfff0_0000_0000_0000,
+                    0x7ff8_0000_0000_0001,
+                    0x7ff0_0000_0000_0001,
+                    0x3ff0_0000_0000_0000,
+                ],
+                vec![8],
+            ),
+        );
+        sd.insert(
+            "a.norm".to_string(),
+            f64_tensor_from_bits(&[0xc004_0000_0000_0000, 0x3ff4_0000_0000_0000], vec![2]),
+        );
+
+        assert_eq!(
+            native_f64_save_bulk_summary(&sd),
+            include_str!(
+                "../../../artifacts/optimization/golden_outputs/ft_serialize_f64_save_bulk_frankentorch-kgs4-37.txt"
+            )
+        );
+    }
+
+    #[test]
+    fn native_format_f16_bf16_save_bulk_golden_summary_matches_fixture() {
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "z.f16".to_string(),
+            DenseTensor::from_contiguous_values_f16(
+                vec![
+                    Float16::from_bits(0x0000),
+                    Float16::from_bits(0x8000),
+                    Float16::from_bits(0x0001),
+                    Float16::from_bits(0x7c00),
+                ],
+                vec![4],
+                Device::Cpu,
+            )
+            .unwrap(),
+        );
+        sd.insert(
+            "a.bf16".to_string(),
+            DenseTensor::from_contiguous_values_bf16(
+                vec![
+                    BFloat16::from_bits(0x0000),
+                    BFloat16::from_bits(0x8000),
+                    BFloat16::from_bits(0x0001),
+                    BFloat16::from_bits(0x7f80),
+                ],
+                vec![4],
+                Device::Cpu,
+            )
+            .unwrap(),
+        );
+
+        assert_eq!(
+            native_f16_bf16_save_bulk_summary(&sd),
+            include_str!(
+                "../../../artifacts/optimization/golden_outputs/ft_serialize_f16_bf16_save_chunk_buffer_frankentorch-kgs4-43.txt"
+            )
+        );
+
+        let path = test_temp_path("ft_test_f16_bf16_chunked_native_save");
+        let _ = std::fs::remove_file(&path);
+        save_state_dict(&sd, &path).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(saved, super::encode_state_dict_to_bytes(&sd).unwrap());
+    }
+
+    #[test]
+    fn streaming_native_save_matches_encoder_bytes() {
+        let mut sd = BTreeMap::new();
+        let z =
+            DenseTensor::from_contiguous_values_f32(vec![1.0, -2.5], vec![2], Device::Cpu).unwrap();
+        let a =
+            DenseTensor::from_contiguous_values(vec![3.0, 4.0, 5.0], vec![3], Device::Cpu).unwrap();
+        sd.insert("z".to_string(), z);
+        sd.insert("a".to_string(), a);
+
+        let expected = super::encode_state_dict_to_bytes(&sd).unwrap();
+        let path = test_temp_path("ft_test_streaming_native_save_matches_encoder_bytes");
+        let _ = std::fs::remove_file(&path);
+        save_state_dict(&sd, &path).unwrap();
+        let persisted = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(persisted, expected);
+    }
+
+    #[test]
+    fn load_invalid_magic() {
+        let data = b"NOPE0000";
+        let result = load_state_dict_from_bytes(data);
+        assert!(matches!(result, Err(TensorIOError::InvalidMagic)));
+    }
+
+    #[test]
+    fn load_truncated_file() {
+        let data = b"FTSV";
+        let result = load_state_dict_from_bytes(data);
+        assert!(matches!(result, Err(TensorIOError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn native_format_rejects_truncated_shape_dims() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&1u64.to_le_bytes()); // num_tensors = 1
+        data.extend_from_slice(&5u64.to_le_bytes()); // key_len = 5
+        data.extend_from_slice(b"abcde"); // key
+        data.extend_from_slice(&2u64.to_le_bytes()); // ndim = 2 (but no dims follow)
+
+        let err = load_state_dict_from_bytes(&data).expect_err("truncated shape dims must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("truncated shape data"));
+    }
+
+    #[test]
+    fn load_unsupported_version() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&99u32.to_le_bytes()); // future version
+        let result = load_state_dict_from_bytes(&data);
+        assert!(matches!(
+            result,
+            Err(TensorIOError::UnsupportedVersion { .. })
+        ));
+    }
+
+    // Pin the exact diagnostic strings for the FT-native state-file
+    // error variants. These messages are the contract that downstream
+    // tooling (log scrapers, corruption-recovery scripts, alerting)
+    // relies on to discriminate failure modes — silently reformatting
+    // them is a contract break. Tracked under frankentorch-1s57.
+
+    #[test]
+    fn invalid_magic_diagnostic_snapshot() {
+        let err =
+            load_state_dict_from_bytes(b"NOPE0000").expect_err("invalid magic bytes must fail");
+        assert!(matches!(err, TensorIOError::InvalidMagic));
+        insta::assert_snapshot!("invalid_magic_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn unsupported_version_diagnostic_snapshot() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&99u32.to_le_bytes());
+        let err = load_state_dict_from_bytes(&data).expect_err("future version must fail");
+        assert!(matches!(err, TensorIOError::UnsupportedVersion { .. }));
+        insta::assert_snapshot!("unsupported_version_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn truncated_shape_dims_diagnostic_snapshot() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&1u64.to_le_bytes());
+        data.extend_from_slice(&5u64.to_le_bytes());
+        data.extend_from_slice(b"abcde");
+        data.extend_from_slice(&2u64.to_le_bytes());
+        let err = load_state_dict_from_bytes(&data).expect_err("truncated shape dims must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        insta::assert_snapshot!("truncated_shape_dims_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn io_error_diagnostic_snapshot() {
+        // Pin the Io variant wrapper format. Log scrapers and
+        // corruption-recovery scripts parse this exact format —
+        // dropping the path or message context is a contract
+        // break. Tracked under frankentorch-1okq.
+        let err = TensorIOError::Io {
+            path: "/tmp/ft_missing.ftsv".to_string(),
+            message: "No such file or directory (os error 2)".to_string(),
+        };
+        insta::assert_snapshot!("io_error_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn tensor_error_wrapper_diagnostic_snapshot() {
+        // Pin the TensorError wrapper format that prepends
+        // "tensor error: " to the underlying DenseTensorError.
+        // Use UnsupportedLayout as a deterministic wrappee.
+        // Tracked under frankentorch-1okq.
+        let err: TensorIOError = ft_core::DenseTensorError::UnsupportedLayout.into();
+        insta::assert_snapshot!("tensor_error_wrapper_diagnostic", err.to_string());
+    }
+
+    #[test]
+    fn load_state_dict_rejects_trailing_bytes() {
+        let mut sd = BTreeMap::new();
+        sd.insert("w".to_string(), make_f64_tensor(vec![1.0, 2.0], vec![2]));
+
+        let mut bytes = super::encode_state_dict_to_bytes(&sd).unwrap();
+        bytes.extend_from_slice(b"junk");
+
+        let err = load_state_dict_from_bytes(&bytes).expect_err("trailing bytes must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("trailing bytes"));
+    }
+
+    #[test]
+    fn load_state_dict_rejects_impossible_tensor_count() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&2u64.to_le_bytes()); // num_tensors = 2
+        data.extend_from_slice(&[0u8; 20]); // fewer than 2 * 21 bytes remaining
+
+        let err = load_state_dict_from_bytes(&data).expect_err("impossible tensor count must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("claimed 2 tensors"));
+    }
+
+    #[test]
+    fn load_state_dict_rejects_duplicate_tensor_keys() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&2u64.to_le_bytes()); // num_tensors = 2
+
+        for value in [1.0_f64, 2.0_f64] {
+            data.extend_from_slice(&1u64.to_le_bytes()); // key length
+            data.push(b'w');
+            data.extend_from_slice(&1u64.to_le_bytes()); // ndim
+            data.extend_from_slice(&1u64.to_le_bytes()); // shape[0]
+            data.push(0); // F64 dtype tag
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let err = load_state_dict_from_bytes(&data).expect_err("duplicate keys must fail closed");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("duplicate tensor key"));
+    }
+
+    #[test]
+    fn save_state_dict_unsupported_dtype_leaves_existing_file_untouched() {
+        let path = test_temp_path("ft_test_save_unsupported_dtype");
+        let original = b"sentinel-state";
+        std::fs::write(&path, original).unwrap();
+
+        let tensor = DenseTensor::from_contiguous_values_f32(vec![1.0, 2.0], vec![2], Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::Complex64)
+            .unwrap();
+        let mut sd = BTreeMap::new();
+        sd.insert("complex".to_string(), tensor);
+
+        let err = save_state_dict(&sd, &path).expect_err("unsupported dtype must fail");
+        let persisted = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert_eq!(persisted, original);
+    }
+
+    #[test]
+    fn magic_bytes_present() {
+        let dir = test_temp_path("ft_test_magic");
+        let _ = std::fs::remove_file(&dir);
+        let sd = BTreeMap::new();
+        save_state_dict(&sd, &dir).unwrap();
+        let data = std::fs::read(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+        assert_eq!(&data[0..4], b"FTSV");
+    }
+
+    #[test]
+    fn save_load_large_tensor() {
+        let dir = test_temp_path("ft_test_save_large");
+        let _ = std::fs::remove_file(&dir);
+        let n = 10_000;
+        let values: Vec<f64> = (0..n).map(|i| i as f64 * 0.001).collect();
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "big".to_string(),
+            make_f64_tensor(values.clone(), vec![100, 100]),
+        );
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        let loaded_vals = loaded["big"].contiguous_values().unwrap();
+        assert_eq!(loaded_vals.len(), n);
+        for i in 0..n {
+            assert!(
+                (loaded_vals[i] - values[i]).abs() < f64::EPSILON,
+                "mismatch at {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn tensor_io_error_display() {
+        let cases = vec![
+            TensorIOError::InvalidMagic,
+            TensorIOError::UnsupportedVersion { found: 99, max: 1 },
+            TensorIOError::Corrupt {
+                reason: "test".to_string(),
+            },
+            TensorIOError::Io {
+                path: "/tmp/test".to_string(),
+                message: "not found".to_string(),
+            },
+        ];
+        for err in &cases {
+            let msg = format!("{err}");
+            assert!(!msg.is_empty());
+        }
+    }
+
+    #[test]
+    fn overwrite_existing_file() {
+        let dir = test_temp_path("ft_test_overwrite");
+        let _ = std::fs::remove_file(&dir);
+
+        // Write first version
+        let mut sd1 = BTreeMap::new();
+        sd1.insert("a".to_string(), make_f64_tensor(vec![1.0], vec![1]));
+        save_state_dict(&sd1, &dir).unwrap();
+
+        // Overwrite with different data
+        let mut sd2 = BTreeMap::new();
+        sd2.insert("b".to_string(), make_f64_tensor(vec![2.0, 3.0], vec![2]));
+        save_state_dict(&sd2, &dir).unwrap();
+
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        // Should only contain the second version
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.contains_key("b"));
+        assert_eq!(loaded["b"].contiguous_values().unwrap(), &[2.0, 3.0]);
+    }
+
+    // ── SafeTensors Format Tests ────────────────────────────────────────
+
+    use super::{
+        load_safetensors, load_safetensors_from_bytes, load_safetensors_metadata, save_safetensors,
+    };
+
+    #[test]
+    fn safetensors_round_trip_f64() {
+        let path = test_temp_path("ft_test_st_f64.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "weight".to_string(),
+            make_f64_tensor(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]),
+        );
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.len(), 1);
+        let t = &loaded["weight"];
+        assert_eq!(t.meta().shape(), &[2, 2]);
+        assert_eq!(t.meta().dtype(), DType::F64);
+        assert_eq!(t.contiguous_values().unwrap(), &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn safetensors_round_trip_f32() {
+        let path = test_temp_path("ft_test_st_f32.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        let meta = TensorMeta::from_shape(vec![3], DType::F32, Device::Cpu);
+        let t = DenseTensor::from_storage_f32(meta, vec![1.0f32, 2.0, 3.0]).unwrap();
+        sd.insert("w".to_string(), t);
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded["w"].meta().dtype(), DType::F32);
+        assert_eq!(
+            loaded["w"].contiguous_values_f32().unwrap(),
+            &[1.0f32, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn safetensors_respects_storage_offset() {
+        let path = test_temp_path("ft_test_st_offset.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        let meta = TensorMeta::from_shape(vec![2], DType::F32, Device::Cpu).with_storage_offset(1);
+        let t = DenseTensor::from_storage_f32(meta, vec![0.5f32, 1.25, 2.5]).unwrap();
+        sd.insert("x".to_string(), t);
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded["x"].contiguous_values_f32().unwrap(),
+            &[1.25f32, 2.5]
+        );
+    }
+
+    #[test]
+    fn safetensors_rejects_noncontiguous_tensor() {
+        let path = test_temp_path("ft_test_st_noncontig.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        let meta =
+            TensorMeta::from_shape_and_strides(vec![2, 2], vec![3, 1], 0, DType::F64, Device::Cpu)
+                .unwrap();
+        let t = DenseTensor::from_storage(meta, vec![1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+        sd.insert("x".to_string(), t);
+
+        let err = save_safetensors(&sd, &path, None).expect_err("noncontiguous must fail");
+        let msg = err.to_string();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            msg.contains("contiguous"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn safetensors_round_trip_f16() {
+        let path = test_temp_path("ft_test_st_f16.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        let vals: Vec<ft_core::Float16> = vec![1.0f32, 2.0, 3.0]
+            .into_iter()
+            .map(ft_core::Float16::from_f32)
+            .collect();
+        let meta = TensorMeta::from_shape(vec![3], DType::F16, Device::Cpu);
+        let t = DenseTensor::from_storage_f16(meta, vals.clone()).unwrap();
+        sd.insert("h".to_string(), t);
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded["h"].meta().dtype(), DType::F16);
+        let loaded_f32: Vec<f32> = loaded["h"].typed_storage().to_f32_vec();
+        assert_eq!(loaded_f32, vec![1.0f32, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn safetensors_round_trip_bf16() {
+        let path = test_temp_path("ft_test_st_bf16.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        let vals: Vec<ft_core::BFloat16> = vec![1.0f32, 2.0, 3.0]
+            .into_iter()
+            .map(ft_core::BFloat16::from_f32)
+            .collect();
+        let meta = TensorMeta::from_shape(vec![3], DType::BF16, Device::Cpu);
+        let t = DenseTensor::from_storage_bf16(meta, vals).unwrap();
+        sd.insert("b".to_string(), t);
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded["b"].meta().dtype(), DType::BF16);
+        let loaded_f32: Vec<f32> = loaded["b"].typed_storage().to_f32_vec();
+        assert_eq!(loaded_f32, vec![1.0f32, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn safetensors_empty_state_dict() {
+        let path = test_temp_path("ft_test_st_empty.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let sd: BTreeMap<String, DenseTensor> = BTreeMap::new();
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn fuzz_corpus_safetensors_does_not_panic() {
+        // The /fuzz/corpus/ft_serialize_safetensors/ directory ships a set of
+        // hand-built seed inputs that the cargo-fuzz target uses to bootstrap
+        // coverage. Verify here (in the unit-test harness) that every seed
+        // either parses cleanly or returns a graceful Err — never panics —
+        // so a future change that introduces a panic on a corpus input is
+        // caught at `cargo test` time long before the fuzzer runs.
+        let mut corpus_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        corpus_dir.pop(); // crates/
+        corpus_dir.pop(); // workspace root
+        corpus_dir.push("fuzz");
+        corpus_dir.push("corpus");
+        corpus_dir.push("ft_serialize_safetensors");
+        if !corpus_dir.exists() {
+            // Workspace layout could change; skip rather than fail the suite
+            // when running outside a checkout that includes the fuzz corpus.
+            return;
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&corpus_dir)
+            .expect("read corpus dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        entries.sort();
+        assert!(
+            !entries.is_empty(),
+            "safetensors fuzz corpus must contain at least one seed"
+        );
+        for path in &entries {
+            let bytes = std::fs::read(path).expect("read corpus seed");
+            // Discard the result; we only care that the call returns and
+            // doesn't unwind. Both Ok and Err are acceptable outcomes.
+            let _ = super::load_safetensors_from_bytes(&bytes);
+        }
+    }
+
+    #[test]
+    fn fuzz_corpus_state_dict_does_not_panic() {
+        // Companion guard for the native FTSV state-dict fuzz corpus.
+        let mut corpus_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        corpus_dir.pop(); // crates/
+        corpus_dir.pop(); // workspace root
+        corpus_dir.push("fuzz");
+        corpus_dir.push("corpus");
+        corpus_dir.push("ft_serialize_state_dict");
+        if !corpus_dir.exists() {
+            return;
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&corpus_dir)
+            .expect("read corpus dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        entries.sort();
+        assert!(
+            !entries.is_empty(),
+            "state-dict fuzz corpus must contain at least one seed"
+        );
+        for path in &entries {
+            let bytes = std::fs::read(path).expect("read corpus seed");
+            let _ = super::load_state_dict_from_bytes(&bytes);
+        }
+    }
+
+    #[test]
+    fn safetensors_multiple_tensors() {
+        let path = test_temp_path("ft_test_st_multi.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        sd.insert(
+            "layer1.weight".to_string(),
+            make_f64_tensor(vec![1.0, 2.0], vec![2]),
+        );
+        sd.insert(
+            "layer1.bias".to_string(),
+            make_f64_tensor(vec![0.5], vec![1]),
+        );
+        sd.insert(
+            "layer2.weight".to_string(),
+            make_f64_tensor(vec![3.0, 4.0, 5.0, 6.0], vec![2, 2]),
+        );
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded = load_safetensors(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded["layer1.weight"].contiguous_values().unwrap(),
+            &[1.0, 2.0]
+        );
+        assert_eq!(loaded["layer1.bias"].contiguous_values().unwrap(), &[0.5]);
+        assert_eq!(
+            loaded["layer2.weight"].contiguous_values().unwrap(),
+            &[3.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(loaded["layer2.weight"].meta().shape(), &[2, 2]);
+    }
+
+    #[test]
+    fn safetensors_with_metadata() {
+        let path = test_temp_path("ft_test_st_meta.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let mut sd = BTreeMap::new();
+        sd.insert("x".to_string(), make_f64_tensor(vec![1.0], vec![1]));
+
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("format".to_string(), "ft".to_string());
+        meta.insert("version".to_string(), "1".to_string());
+
+        save_safetensors(&sd, &path, Some(&meta)).unwrap();
+        let loaded_meta = load_safetensors_metadata(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let loaded_meta = loaded_meta.expect("metadata should be present");
+        assert_eq!(loaded_meta.get("format").unwrap(), "ft");
+        assert_eq!(loaded_meta.get("version").unwrap(), "1");
+    }
+
+    #[test]
+    fn safetensors_no_metadata() {
+        let path = test_temp_path("ft_test_st_nometa.safetensors");
+        let _ = std::fs::remove_file(&path);
+        let sd: BTreeMap<String, DenseTensor> = BTreeMap::new();
+
+        save_safetensors(&sd, &path, None).unwrap();
+        let loaded_meta = load_safetensors_metadata(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(loaded_meta.is_none());
+    }
+
+    #[test]
+    fn safetensors_from_bytes_round_trip() {
+        let mut sd = BTreeMap::new();
+        sd.insert("a".to_string(), make_f64_tensor(vec![1.0, 2.0], vec![2]));
+
+        let path = test_temp_path("ft_test_st_bytes.safetensors");
+        let _ = std::fs::remove_file(&path);
+        save_safetensors(&sd, &path, None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let loaded = load_safetensors_from_bytes(&bytes).unwrap();
+        assert_eq!(loaded["a"].contiguous_values().unwrap(), &[1.0, 2.0]);
+    }
+
+    #[test]
+    fn safetensors_corrupt_bytes() {
+        let result = load_safetensors_from_bytes(b"not a safetensors file");
+        assert!(result.is_err());
+    }
+
+    fn malformed_safetensors_bytes(dtype: &str, shape: &[usize], raw_payload: &[u8]) -> Vec<u8> {
+        let header = json!({
+            "bad": {
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [0, raw_payload.len()],
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).expect("header must encode");
+        let mut bytes = Vec::with_capacity(8 + header_bytes.len() + raw_payload.len());
+        bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header_bytes);
+        bytes.extend_from_slice(raw_payload);
+        bytes
+    }
+
+    #[test]
+    fn safetensors_rejects_f32_payload_with_extra_trailing_byte() {
+        let bytes = malformed_safetensors_bytes("F32", &[1], &[0, 0, 128, 63, 255]);
+
+        let err = load_safetensors_from_bytes(&bytes).expect_err("invalid width must fail");
+        let msg = err.to_string();
+
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(
+            msg.contains("invalid payload width") || msg.contains("safetensors"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn safetensors_rejects_f16_payload_with_odd_byte_count() {
+        let bytes = malformed_safetensors_bytes("F16", &[1], &[0, 60, 1]);
+
+        let err = load_safetensors_from_bytes(&bytes).expect_err("invalid width must fail");
+        let msg = err.to_string();
+
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(
+            msg.contains("invalid payload width") || msg.contains("safetensors"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn safetensors_rejects_i64_dtype_for_dense_tensor_loader() {
+        let bytes = malformed_safetensors_bytes("I64", &[1], &42_i64.to_le_bytes());
+
+        let err = load_safetensors_from_bytes(&bytes).expect_err("i64 dtype must fail");
+        let msg = err.to_string();
+
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(
+            msg.contains("integer/bool SafeTensors dtype") || msg.contains("unsupported"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn safetensors_rejects_bool_dtype_for_dense_tensor_loader() {
+        let bytes = malformed_safetensors_bytes("BOOL", &[1], &[1]);
+
+        let err = load_safetensors_from_bytes(&bytes).expect_err("bool dtype must fail");
+        let msg = err.to_string();
+
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(
+            msg.contains("integer/bool SafeTensors dtype") || msg.contains("unsupported"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    // ── frankentorch-u0p: Audit edge cases ───────────────────────��─────
+
+    #[test]
+    fn native_format_rejects_shape_overflow() {
+        // Craft a file with shape dimensions that overflow when multiplied:
+        // shape = [usize::MAX, 2] => product overflows
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&1u64.to_le_bytes()); // num_tensors = 1
+        // key: "x"
+        data.extend_from_slice(&1u64.to_le_bytes());
+        data.push(b'x');
+        // ndim = 2
+        data.extend_from_slice(&2u64.to_le_bytes());
+        // shape[0] = usize::MAX, shape[1] = 2
+        data.extend_from_slice(&(usize::MAX as u64).to_le_bytes());
+        data.extend_from_slice(&2u64.to_le_bytes());
+        // dtype tag = 0 (F64)
+        data.push(0);
+
+        let err = load_state_dict_from_bytes(&data).expect_err("shape overflow must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("shape overflow"));
+    }
+
+    #[test]
+    fn native_format_rejects_excessive_tensor_count() {
+        // Craft a file claiming billions of tensors with only a few bytes remaining
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&u64::MAX.to_le_bytes()); // absurd num_tensors
+
+        let err = load_state_dict_from_bytes(&data).expect_err("excessive count must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("tensors but only"));
+    }
+
+    #[test]
+    fn native_format_rejects_byte_count_overflow_f64() {
+        // Craft a shape that doesn't overflow itself but numel * 8 does
+        // shape = [usize::MAX / 4] => numel = usize::MAX/4, numel * 8 overflows
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FTSV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&1u64.to_le_bytes()); // num_tensors = 1
+        // key: "y"
+        data.extend_from_slice(&1u64.to_le_bytes());
+        data.push(b'y');
+        // ndim = 1
+        data.extend_from_slice(&1u64.to_le_bytes());
+        // shape[0] = usize::MAX / 4 (won't overflow in shape product but numel*8 will)
+        let big_dim = usize::MAX / 4;
+        data.extend_from_slice(&(big_dim as u64).to_le_bytes());
+        // dtype tag = 0 (F64)
+        data.push(0);
+
+        let err = load_state_dict_from_bytes(&data).expect_err("byte overflow must fail");
+        assert!(matches!(err, TensorIOError::Corrupt { .. }));
+        assert!(err.to_string().contains("overflow"));
+    }
+
+    #[test]
+    fn native_format_round_trip_zero_element_tensor() {
+        let dir = test_temp_path("ft_test_zero_elem");
+        let _ = std::fs::remove_file(&dir);
+        let mut sd = BTreeMap::new();
+        sd.insert("empty".to_string(), make_f64_tensor(vec![], vec![0]));
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded["empty"].meta().shape(), &[0]);
+        assert!(loaded["empty"].contiguous_values().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_format_round_trip_high_dimensional_tensor() {
+        let dir = test_temp_path("ft_test_high_dim");
+        let _ = std::fs::remove_file(&dir);
+        let mut sd = BTreeMap::new();
+        // 5D tensor: [1, 1, 1, 1, 2]
+        sd.insert(
+            "deep".to_string(),
+            make_f64_tensor(vec![7.0, 8.0], vec![1, 1, 1, 1, 2]),
+        );
+
+        save_state_dict(&sd, &dir).unwrap();
+        let loaded = load_state_dict(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+
+        assert_eq!(loaded["deep"].meta().shape(), &[1, 1, 1, 1, 2]);
+        assert_eq!(loaded["deep"].contiguous_values().unwrap(), &[7.0, 8.0]);
+    }
+
+    /// Replay every fuzz-corpus seed for the checkpoint decoder and
+    /// require that none of them panic. The fuzz target itself
+    /// (`fuzz/fuzz_targets/ft_serialize_checkpoint.rs`) makes the same
+    /// guarantee for libFuzzer-generated mutations, but those binaries
+    /// only build under `cargo fuzz` (nightly + libfuzzer-sys runtime).
+    /// Running the same seeds through a plain `cargo test` keeps the
+    /// corpus from silently rotting and gives non-fuzz CI lanes a
+    /// regression net for any future panic introduced into
+    /// `decode_checkpoint` / `decode_snapshot`.
+    #[test]
+    fn checkpoint_decoder_corpus_seeds_do_not_panic() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let corpus_dir = manifest_dir
+            .join("..")
+            .join("..")
+            .join("fuzz")
+            .join("corpus")
+            .join("ft_serialize_checkpoint");
+
+        let entries = match std::fs::read_dir(&corpus_dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // Corpus directory absent (e.g. published-crates build that
+                // ships only `crates/`). Skip rather than fail.
+                eprintln!(
+                    "checkpoint_decoder_corpus_seeds_do_not_panic: corpus dir not found at {} ({error}); skipping",
+                    corpus_dir.display()
+                );
+                return;
+            }
+        };
+
+        let mut seeds_seen = 0usize;
+        for entry in entries {
+            let entry = entry.expect("corpus dir read_dir entry");
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("corpus seed read");
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                // Corpus seeds are JSON text; non-UTF-8 means the file
+                // was truncated by an editor or a binary blob slipped
+                // in. Either way the fuzz target itself short-circuits
+                // on non-UTF-8, so we mirror that here.
+                continue;
+            };
+            // Both decoder modes plus the snapshot wrapper — same
+            // surface as the fuzz target.
+            let _ = super::decode_checkpoint(text, super::DecodeMode::Strict);
+            let _ = super::decode_checkpoint(text, super::DecodeMode::Hardened);
+            let _ = super::decode_snapshot(text);
+            seeds_seen += 1;
+        }
+
+        assert!(
+            seeds_seen >= 21,
+            "expected at least 21 corpus seeds, walked {seeds_seen} in {}",
+            corpus_dir.display()
+        );
+    }
+}

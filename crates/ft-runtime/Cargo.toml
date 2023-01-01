@@ -1,0 +1,27 @@
+[package]
+name = "ft-runtime"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+
+[features]
+default = []
+asupersync-integration = ["dep:asupersync"]
+frankentui-integration = ["dep:ftui"]
+
+[dependencies]
+ft-core = { workspace = true }
+asupersync = { workspace = true, optional = true }
+ftui = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+ft-serialize = { workspace = true }
+insta = "1.43.1"
+
+[[bench]]
+name = "runtime_bench"
+harness = false
+
+[lints]
+workspace = true

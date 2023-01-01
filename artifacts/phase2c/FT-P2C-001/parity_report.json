@@ -1,0 +1,14 @@
+{
+  "packet_id": "FT-P2C-001",
+  "suite": "tensor_core_dac",
+  "strict": {
+    "cases_total": 7,
+    "cases_passed": 7
+  },
+  "hardened": {
+    "cases_total": 7,
+    "cases_passed": 7
+  },
+  "status": "parity_green",
+  "generated_from": "cargo test -p ft-conformance -- --nocapture"
+}

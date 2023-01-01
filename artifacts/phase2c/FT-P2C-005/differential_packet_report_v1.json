@@ -1,0 +1,644 @@
+{
+  "schema_version": "ft-p2c-differential-packet-v1",
+  "generated_at": "2026-02-16T06:57:16Z",
+  "packet_id": "FT-P2C-005",
+  "source_report": "artifacts/phase2c/conformance/differential_report_v1.json",
+  "total_checks": 168,
+  "pass_checks": 160,
+  "allowlisted_checks": 8,
+  "blocking_checks": 0,
+  "non_pass_checks": 8,
+  "status_breakdown": {
+    "pass": 160,
+    "allowlisted_drift": 8
+  },
+  "suite_breakdown": {
+    "scalar_dac": 36,
+    "tensor_meta": 104,
+    "dispatch_key": 28
+  },
+  "mode_breakdown": {
+    "hardened": 84,
+    "strict": 84
+  },
+  "comparator_breakdown": {
+    "abs_tol": 40,
+    "alias_policy": 8,
+    "contiguous": 8,
+    "linear_index": 8,
+    "metamorphic_offset_shift_contiguous_local": 8,
+    "metamorphic_offset_shift_contiguous_oracle": 8,
+    "metamorphic_offset_shift_linear_local": 8,
+    "metamorphic_offset_shift_linear_oracle": 8,
+    "metamorphic_offset_shift_numel_local": 8,
+    "metamorphic_offset_shift_numel_oracle": 8,
+    "numel": 8,
+    "oracle_guard": 8,
+    "fail_closed": 8,
+    "fail_closed_oracle": 4,
+    "fail_closed_oracle_guard": 4,
+    "adversarial_autograd_without_cpu_rejected": 2,
+    "adversarial_unknown_key_rejected": 2,
+    "mode_split_policy": 16,
+    "metamorphic_commutative_local": 4
+  },
+  "metamorphic_checks": [
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "hardened",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:broadcast_stride_zero_valid",
+      "case_name": "broadcast_stride_zero_valid",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:contiguous_basic_index",
+      "case_name": "contiguous_basic_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:scalar_offset_index",
+      "case_name": "scalar_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_contiguous_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_linear_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:strided_offset_index",
+      "case_name": "strided_offset_index",
+      "mode": "strict",
+      "comparator": "metamorphic_offset_shift_numel_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/hardened:strict_autograd_route",
+      "case_name": "strict_autograd_route",
+      "mode": "hardened",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/hardened:strict_cpu_route",
+      "case_name": "strict_cpu_route",
+      "mode": "hardened",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/strict:strict_autograd_route",
+      "case_name": "strict_autograd_route",
+      "mode": "strict",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/strict:strict_cpu_route",
+      "case_name": "strict_cpu_route",
+      "mode": "strict",
+      "comparator": "metamorphic_commutative_local",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    }
+  ],
+  "adversarial_fail_closed_checks": [
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "reason_code": "oracle_guard_skip"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "hardened",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/hardened:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "hardened",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "reason_code": "oracle_guard_skip"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_rank_stride_extra_fail_closed",
+      "case_name": "invalid_rank_stride_extra_fail_closed",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_rank_stride_mismatch",
+      "case_name": "invalid_rank_stride_mismatch",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_storage_offset_overflow",
+      "case_name": "invalid_storage_offset_overflow",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "reason_code": "oracle_guard_skip"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "strict",
+      "comparator": "fail_closed",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-001/tensor_meta/strict:invalid_storage_offset_overflow_large",
+      "case_name": "invalid_storage_offset_overflow_large",
+      "mode": "strict",
+      "comparator": "fail_closed_oracle_guard",
+      "status": "pass",
+      "reason_code": "oracle_guard_skip"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/hardened:adversarial_autograd_without_cpu",
+      "case_name": "adversarial_autograd_without_cpu",
+      "mode": "hardened",
+      "comparator": "adversarial_autograd_without_cpu_rejected",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/hardened:adversarial_unknown_key",
+      "case_name": "adversarial_unknown_key",
+      "mode": "hardened",
+      "comparator": "adversarial_unknown_key_rejected",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/strict:adversarial_autograd_without_cpu",
+      "case_name": "adversarial_autograd_without_cpu",
+      "mode": "strict",
+      "comparator": "adversarial_autograd_without_cpu_rejected",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    },
+    {
+      "scenario_id": "ft_p2c_005/FT-P2C-002/dispatch_key/strict:adversarial_unknown_key",
+      "case_name": "adversarial_unknown_key",
+      "mode": "strict",
+      "comparator": "adversarial_unknown_key_rejected",
+      "status": "pass",
+      "reason_code": "parity_ok"
+    }
+  ],
+  "packet_allowlist_reconciliation": {
+    "global_allowlisted_drifts": 8,
+    "packet_allowlisted_drifts": 8,
+    "note": "FT-P2C-005 projection carries hardened dispatch policy allowlists from FT-P2C-002; no blocking drifts remain."
+  },
+  "risk_linkage": {
+    "threat_ids_covered": [
+      "THR-501",
+      "THR-502",
+      "THR-503",
+      "THR-504",
+      "THR-505"
+    ],
+    "deferred_gap_ids": [
+      "FTP2C005-B06",
+      "THR-506"
+    ],
+    "risk_note_path": "artifacts/phase2c/FT-P2C-005/threat_model.md"
+  }
+}

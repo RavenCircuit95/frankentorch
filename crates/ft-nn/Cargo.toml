@@ -1,0 +1,24 @@
+[package]
+name = "ft-nn"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+
+[dependencies]
+ft-core = { workspace = true }
+ft-api = { workspace = true }
+ft-autograd = { workspace = true }
+ft-dispatch = { workspace = true }
+ft-kernel-cpu = { workspace = true }
+rayon = "1.10"
+
+[dev-dependencies]
+criterion = { workspace = true }
+insta = "1.47.2"
+
+[[bench]]
+name = "nn_bench"
+harness = false
+
+[lints]
+workspace = true
